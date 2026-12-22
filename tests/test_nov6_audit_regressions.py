@@ -311,7 +311,7 @@ def test_run_survives_empty_choices_none_message_and_provider_exception(monkeypa
 
 
 def test_run_survives_tool_call_without_function_or_with_list_name(monkeypatch):
-    """A tool call missing .function or with a list .function.name must not crash the turn."""
+    """A tool call missing .function or with a list .function.name must not crash or run a 2nd model pass."""
     bare_call = SimpleNamespace(id="call_bare")
     list_name_call = SimpleNamespace(
         id="call_list_name",
@@ -321,9 +321,10 @@ def test_run_survives_tool_call_without_function_or_with_list_name(monkeypatch):
         choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[bare_call, list_name_call]))]
     )
     second_resp = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="Recovered cleanly.", tool_calls=None))]
+        choices=[SimpleNamespace(message=SimpleNamespace(content="Should not be returned.", tool_calls=None))]
     )
-    monkeypatch.setattr(bot.client.chat.completions, "create", MagicMock(side_effect=[first_resp, second_resp]))
+    mock_create = MagicMock(side_effect=[first_resp, second_resp])
+    monkeypatch.setattr(bot.client.chat.completions, "create", mock_create)
     monkeypatch.setattr("builtins.input", MagicMock(side_effect=["Thunderfury", "quit"]))
     printed = []
     monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(" ".join(str(x) for x in a)))
@@ -331,7 +332,10 @@ def test_run_survives_tool_call_without_function_or_with_list_name(monkeypatch):
     run()
 
     output = "\n".join(printed)
-    assert "Loremaster: Recovered cleanly." in output
+    assert mock_create.call_count == 1
+    assert "Should not be returned." not in output
+    assert "invalid tool arguments" in output.lower()
+    assert "unsupported tool" in output.lower()
     assert "Goodbye!" in output
     assert json.dumps(bot.history)
 

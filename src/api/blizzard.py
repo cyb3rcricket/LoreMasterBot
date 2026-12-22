@@ -7,11 +7,17 @@ message: GET reads data, POST sends a form such as a login.
 This file is the only place that should contact blizzard.com / battle.net.
 Handlers call these functions and turn the results into text for the model.
 """
+from contextlib import contextmanager
+import contextvars
+from dataclasses import dataclass, field
+import re
+import threading
 import time
 
 import requests
 
-from src.config import CLIENT_ID, CLIENT_SECRET
+from src import config as app_config
+from src.config import CLIENT_ID, CLIENT_SECRET, redact_secrets
 
 
 # How long to wait for Blizzard before giving up. Without a timeout, a hung
@@ -20,20 +26,158 @@ BLIZZARD_API_TIMEOUT = 10
 # Time-to-live: how long a cached WoW Token price may be reused. Token gold
 # value changes, so it cannot live in the permanent data_cache.
 WOW_TOKEN_CACHE_TTL_SECONDS = 60
+# Static Game Data cache bounds so long-lived hosted processes stay well within
+# Render Free Tier's 512 MB RAM ceiling and refresh periodically.
+STATIC_CACHE_MAX_ENTRIES = 500
+STATIC_CACHE_TTL_SECONDS = 6 * 3600
+# Maximum retry attempts on HTTP 429 / 502 / 503 / 504 (bounded to protect web latency).
+BLIZZARD_MAX_TRANSIENT_RETRIES = 1
+BLIZZARD_MAX_RETRY_DELAY_SECONDS = 2.0
 
-# The current login password for Blizzard API calls, plus when it expires.
-# Unix time is seconds since 1970-01-01; time.time() returns that number.
+
+@dataclass
+class LookupState:
+    """Request-scoped error classification and disambiguation candidates.
+
+    Stored in a ContextVar so concurrent web requests never overwrite each
+    other's error kind or ambiguous search candidates.
+    """
+    error_kind: str | None = None
+    ambiguous_matches: list = field(default_factory=list)
+
+
+_lookup_state_var: contextvars.ContextVar[LookupState | None] = contextvars.ContextVar(
+    "blizzard_lookup_state",
+    default=None,
+)
+
+
+def get_lookup_state():
+    """Return the LookupState scoped to the current thread/context."""
+    state = _lookup_state_var.get()
+    if state is None:
+        state = LookupState()
+        _lookup_state_var.set(state)
+    return state
+
+
+@contextmanager
+def lookup_scope():
+    """Create an isolated LookupState for one handler invocation and restore on exit."""
+    state = LookupState()
+    token = _lookup_state_var.set(state)
+    try:
+        yield state
+    finally:
+        _lookup_state_var.reset(token)
+
+
+def get_last_error_kind():
+    """Return the current request context's Blizzard failure kind, or None."""
+    return get_lookup_state().error_kind
+
+
+def get_last_error_was_auth():
+    """Return True when the current request context failed with HTTP 401/403."""
+    return get_lookup_state().error_kind == "auth"
+
+
+def get_last_ambiguous_matches():
+    """Return a copy of the current request context's ambiguous search candidates."""
+    return list(get_lookup_state().ambiguous_matches)
+
+
+class BoundedTTLCache(dict):
+    """Thread-safe, dict-compatible in-memory cache with max-entry eviction and TTL.
+
+    Uses time.monotonic() so wall-clock jumps (or unit tests that patch
+    time.time for WoW Token TTL checks) do not accidentally invalidate entries.
+    """
+
+    def __init__(self, maxsize=STATIC_CACHE_MAX_ENTRIES, ttl_seconds=STATIC_CACHE_TTL_SECONDS):
+        super().__init__()
+        self._maxsize = maxsize
+        self._ttl_seconds = ttl_seconds
+        self._timestamps = {}
+        self._lock = threading.RLock()
+
+    def _is_expired(self, key):
+        ts = self._timestamps.get(key)
+        if ts is None:
+            return False
+        elapsed = time.monotonic() - ts
+        return elapsed < 0 or elapsed >= self._ttl_seconds
+
+    def _purge_if_expired(self, key):
+        if super().__contains__(key) and self._is_expired(key):
+            super().__delitem__(key)
+            self._timestamps.pop(key, None)
+            return True
+        return False
+
+    def __setitem__(self, key, value):
+        with self._lock:
+            if super().__contains__(key):
+                super().__delitem__(key)
+            elif len(self) >= self._maxsize:
+                oldest_key = next(iter(self))
+                super().__delitem__(oldest_key)
+                self._timestamps.pop(oldest_key, None)
+            super().__setitem__(key, value)
+            self._timestamps[key] = time.monotonic()
+
+    def __contains__(self, key):
+        with self._lock:
+            if self._purge_if_expired(key):
+                return False
+            return super().__contains__(key)
+
+    def __getitem__(self, key):
+        with self._lock:
+            if self._purge_if_expired(key):
+                raise KeyError(key)
+            return super().__getitem__(key)
+
+    def get(self, key, default=None):
+        with self._lock:
+            if self._purge_if_expired(key):
+                return default
+            return super().get(key, default)
+
+    def pop(self, key, *args):
+        with self._lock:
+            self._timestamps.pop(key, None)
+            return super().pop(key, *args)
+
+    def __delitem__(self, key):
+        with self._lock:
+            self._timestamps.pop(key, None)
+            super().__delitem__(key)
+
+    def clear(self):
+        with self._lock:
+            self._timestamps.clear()
+            super().clear()
+
+
+# Shared OAuth token state guarded by _token_lock so concurrent refreshes
+# reuse a single fresh token instead of stomping on each other.
+_token_lock = threading.RLock()
 blizzard_token = None
 token_expiry = 0   # Unix timestamp when the current token expires
+
+# Legacy module attribute kept solely for backward compatibility with older
+# tests that assign `blizzard.last_error_was_auth = False` during setup.
+# Runtime lookup state is strictly request-scoped via ContextVar (`LookupState`).
 last_error_was_auth = False
 
-# Caches remember earlier answers so the same search or item is not fetched
-# again in this process. Keys are tuples so type and id stay paired.
-# search_cache: key = (entity_type, search_term.lower()) -> id (from search results)
+# Thread-safe shared caches.
+# search_cache: key = (entity_type, search_term.lower()) -> id (unambiguous hits only)
 # data_cache: key = (data_type, id) -> full json data (from detailed fetches)
 # wow_token_cache: {"data": result, "timestamp": float} -> cached token price with TTL
-search_cache = {}
-data_cache = {}
+_wow_token_lock = threading.RLock()
+search_cache = BoundedTTLCache()
+data_cache = BoundedTTLCache()
 wow_token_cache = {"data": None, "timestamp": 0.0}
 
 # Blizzard's name search misses some well-known legendaries. This map jumps
@@ -50,6 +194,48 @@ famous_items = {
 }
 
 
+def _blizzard_region():
+    region = getattr(app_config, "BLIZZARD_REGION", "us") or "us"
+    region = str(region).strip().lower()
+    return region if region in app_config.VALID_BLIZZARD_REGIONS else "us"
+
+
+def _blizzard_locale():
+    locale = getattr(app_config, "BLIZZARD_LOCALE", "en_US") or "en_US"
+    return str(locale).strip() or "en_US"
+
+
+def _api_base_url():
+    return f"https://{_blizzard_region()}.api.blizzard.com/data/wow"
+
+
+def _static_namespace():
+    return f"static-{_blizzard_region()}"
+
+
+def _dynamic_namespace():
+    return f"dynamic-{_blizzard_region()}"
+
+
+def _reset_lookup_state():
+    """Clear the current request context's error and disambiguation state."""
+    state = get_lookup_state()
+    state.error_kind = None
+    state.ambiguous_matches = []
+
+
+def _record_error_kind(kind):
+    """Record the failure classification in the current request context."""
+    state = get_lookup_state()
+    state.error_kind = kind
+
+
+def _record_ambiguous_matches(candidates):
+    """Record ambiguous search candidates in the current request context."""
+    state = get_lookup_state()
+    state.ambiguous_matches = list(candidates or [])
+
+
 def _is_valid_expires_in(expires_in):
     """Return True only when expires_in is a positive int or float (never bool/None/str)."""
     return (
@@ -59,15 +245,65 @@ def _is_valid_expires_in(expires_in):
     )
 
 
+def _response_status_code(exc, response=None):
+    """Extract an HTTP status code from a response or requests exception if available."""
+    if response is not None:
+        code = getattr(response, "status_code", None)
+        if isinstance(code, int):
+            return code
+    exc_response = getattr(exc, "response", None)
+    if exc_response is not None:
+        code = getattr(exc_response, "status_code", None)
+        if isinstance(code, int):
+            return code
+    return None
+
+
 def _is_unauthorized_error(exc, response=None):
     """Return True when a requests error or response represents HTTP 401 Unauthorized."""
-    if response is not None and getattr(response, "status_code", None) == 401:
-        return True
-    exc_response = getattr(exc, "response", None)
-    if exc_response is not None and getattr(exc_response, "status_code", None) == 401:
+    status = _response_status_code(exc, response)
+    if status == 401:
         return True
     text = str(exc)
     return "401" in text or "unauthorized" in text.lower()
+
+
+def _classify_request_error(exc, response=None):
+    """Classify a Blizzard request failure into auth, rate_limit, temporary, or None (404)."""
+    status = _response_status_code(exc, response)
+    if status == 401 or status == 403 or _is_unauthorized_error(exc, response):
+        return "auth"
+    if status == 429:
+        return "rate_limit"
+    if status == 404:
+        return None
+    if status is not None and status >= 500:
+        return "temporary"
+    if isinstance(exc, (requests.exceptions.Timeout, requests.exceptions.ConnectionError)):
+        return "temporary"
+    text = str(exc).lower()
+    if status is None and ("404" in text or "not found" in text):
+        return None
+    if status is None and "429" in text:
+        return "rate_limit"
+    if isinstance(exc, requests.exceptions.RequestException) and status is None:
+        return "temporary"
+    return None
+
+
+def _retry_delay_seconds(response):
+    """Read a capped retry delay from Retry-After, falling back to 0.5 seconds."""
+    headers = getattr(response, "headers", None)
+    if isinstance(headers, dict):
+        raw = headers.get("Retry-After") or headers.get("retry-after")
+        if raw is not None:
+            try:
+                parsed = float(str(raw).strip())
+                if parsed >= 0:
+                    return min(parsed, BLIZZARD_MAX_RETRY_DELAY_SECONDS)
+            except ValueError:
+                pass
+    return 0.5
 
 
 def get_access_token():
@@ -98,7 +334,10 @@ def get_access_token():
                 raise ValueError("Invalid access_token or expires_in in token response")
             return token, expires_in
         except Exception as e:
-            print(f"Error getting access token: {e}")
+            print(f"Error getting access token: {redact_secrets(e)}")
+            status = _response_status_code(e)
+            if status in (400, 401, 403):
+                _record_error_kind("auth")
             if attempt < 2:
                 print(f"⚠️ Token refresh failed, retrying (attempt {attempt+1}/3)...")
                 time.sleep(2)
@@ -108,88 +347,254 @@ def get_access_token():
 
 
 def ensure_valid_token():
-    """Return a usable token, refreshing if it is missing or nearly expired.
+    """Return a usable token, refreshing thread-safely if missing or nearly expired.
 
     Tokens expire. Refreshing 60 seconds early avoids using a token that dies
-    mid-request. If an early refresh fails while the current token has not
-    actually expired yet, the current token is returned so lookups continue.
-    Returns None if no valid token is available.
+    mid-request. Concurrent callers share _token_lock so only one thread hits
+    the OAuth endpoint when a refresh is needed. If an early refresh fails while
+    the current token has not actually expired yet, the current token is
+    returned so lookups continue. Returns None if no valid token is available.
     """
     global blizzard_token, token_expiry
 
-    # Refresh if we have no token OR if it's expiring within the next 60 seconds
-    if not blizzard_token or time.time() >= token_expiry - 60:
-        print("🔄 Refreshing Blizzard access token...")
-        token, expires_in = get_access_token()
+    with _token_lock:
+        if not blizzard_token or time.time() >= token_expiry - 60:
+            print("🔄 Refreshing Blizzard access token...")
+            token, expires_in = get_access_token()
 
-        if isinstance(token, str) and token.strip() and _is_valid_expires_in(expires_in):
-            blizzard_token = token
-            token_expiry = time.time() + expires_in
-            print("✅ Token refreshed successfully!")
-        else:
-            print("❌ Failed to refresh Blizzard token")
-            if blizzard_token and time.time() < token_expiry:
-                return blizzard_token
+            if isinstance(token, str) and token.strip() and _is_valid_expires_in(expires_in):
+                blizzard_token = token
+                token_expiry = time.time() + expires_in
+                print("✅ Token refreshed successfully!")
+            else:
+                print("❌ Failed to refresh Blizzard token")
+                if blizzard_token and time.time() < token_expiry:
+                    return blizzard_token
+                blizzard_token = None
+                token_expiry = 0
+                return None
+
+        return blizzard_token
+
+
+def _refresh_after_unauthorized(failed_token):
+    """Invalidate failed_token and refresh under _token_lock without clobbering newer tokens."""
+    global blizzard_token, token_expiry
+    with _token_lock:
+        if (
+            blizzard_token
+            and blizzard_token != failed_token
+            and time.time() < token_expiry - 60
+        ):
+            return blizzard_token
+        if blizzard_token == failed_token:
             blizzard_token = None
             token_expiry = 0
-            return None
+        elif not blizzard_token:
+            token_expiry = 0
+        else:
+            blizzard_token = None
+            token_expiry = 0
+        return ensure_valid_token()
 
-    return blizzard_token
+
+def _invalidate_token_if_current(failed_token):
+    """Clear the cached token only if it still matches the token that failed."""
+    global blizzard_token, token_expiry
+    with _token_lock:
+        if blizzard_token is None or blizzard_token == failed_token:
+            blizzard_token = None
+            token_expiry = 0
 
 
 def _authorized_get(url, params, access_token):
-    """GET a Blizzard endpoint; on HTTP 401 drop the cached token and retry once with a fresh token."""
-    global blizzard_token, token_expiry, last_error_was_auth
+    """GET a Blizzard endpoint with thread-safe 401 refresh and bounded 429/502-504 retry."""
+    _record_error_kind(None)
+    current_token = access_token
+    auth_retried = False
+    transient_retries = 0
 
-    last_error_was_auth = False
-    headers = {"Authorization": f"Bearer {access_token}"}
-    response = None
-    try:
-        response = requests.get(url, params=params, headers=headers, timeout=BLIZZARD_API_TIMEOUT)
-        response.raise_for_status()
-        return response
-    except Exception as exc:
-        if not _is_unauthorized_error(exc, response):
-            raise
-        blizzard_token = None
-        token_expiry = 0
-        new_token = ensure_valid_token()
-        if not new_token or new_token == access_token:
-            last_error_was_auth = True
-            raise
-        retry_headers = {"Authorization": f"Bearer {new_token}"}
-        retry_response = None
+    while True:
+        headers = {"Authorization": f"Bearer {current_token}"}
+        response = None
         try:
-            retry_response = requests.get(url, params=params, headers=retry_headers, timeout=BLIZZARD_API_TIMEOUT)
-            retry_response.raise_for_status()
-            return retry_response
-        except Exception as retry_exc:
-            if _is_unauthorized_error(retry_exc, retry_response):
-                blizzard_token = None
-                token_expiry = 0
-                last_error_was_auth = True
+            response = requests.get(url, params=params, headers=headers, timeout=BLIZZARD_API_TIMEOUT)
+            response.raise_for_status()
+            return response
+        except Exception as exc:
+            status = _response_status_code(exc, response)
+            if _is_unauthorized_error(exc, response):
+                if auth_retried:
+                    _invalidate_token_if_current(current_token)
+                    _record_error_kind("auth")
+                    raise
+                auth_retried = True
+                new_token = _refresh_after_unauthorized(current_token)
+                if not new_token or new_token == current_token:
+                    _invalidate_token_if_current(current_token)
+                    _record_error_kind("auth")
+                    raise
+                current_token = new_token
+                continue
+
+            if status in (429, 502, 503, 504) and transient_retries < BLIZZARD_MAX_TRANSIENT_RETRIES:
+                transient_retries += 1
+                time.sleep(_retry_delay_seconds(response))
+                continue
+
+            _record_error_kind(_classify_request_error(exc, response))
             raise
+
+
+def _extract_localized_text(value):
+    """Extract a localized display string from a str or locale dict."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, dict):
+        locale = _blizzard_locale()
+        for key in (locale, "en_US"):
+            val = value.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for val in value.values():
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return None
+
+
+def _extract_search_entry_name(data_dict):
+    """Extract the preferred display name string from one Blizzard search result's data dict."""
+    if not isinstance(data_dict, dict):
+        return None
+    return _extract_localized_text(data_dict.get("name"))
+
+
+def _extract_search_entry_details(data_dict):
+    """Extract concise verified distinguishing details present in a Blizzard search record."""
+    if not isinstance(data_dict, dict):
+        return ""
+
+    parts = []
+    for field_name in ("quality", "item_class", "item_subclass", "type", "family", "instance", "area", "category"):
+        raw = data_dict.get(field_name)
+        if isinstance(raw, dict):
+            label = _extract_localized_text(raw.get("name"))
+            if label and label not in parts:
+                parts.append(label)
+
+    level = data_dict.get("level")
+    if isinstance(level, int) and not isinstance(level, bool) and level > 0:
+        parts.append(f"Item Level {level}" if "quality" in data_dict or "item_class" in data_dict else f"Level {level}")
+    else:
+        req_level = data_dict.get("required_level")
+        if isinstance(req_level, int) and not isinstance(req_level, bool) and req_level > 0:
+            parts.append(f"Req Level {req_level}")
+
+    return ", ".join(parts[:3])
+
+
+def _meaningful_tokens(text):
+    """Return lowercase alphanumeric tokens of length >= 3 for plausibility matching."""
+    return [tok for tok in re.findall(r"[a-z0-9]+", text.lower()) if len(tok) >= 3]
+
+
+def _is_plausible_name_match(query_lower, candidate_name):
+    """Return True when candidate_name plausibly corresponds to query_lower."""
+    cand_lower = candidate_name.lower()
+    if query_lower == cand_lower:
+        return True
+    if query_lower in cand_lower:
+        return True
+    if len(cand_lower) >= 3 and cand_lower in query_lower:
+        return True
+    tokens = _meaningful_tokens(query_lower)
+    if tokens and all(tok in cand_lower for tok in tokens):
+        return True
+    return False
+
+
+def _analyze_search_results(results, search_term):
+    """Classify a Blizzard search result list without silently returning an ambiguous guess.
+
+    Rules:
+    - Duplicate representations of the same ID are deduplicated first.
+    - An explicit numeric ID match resolves immediately.
+    - A single distinct exact case-insensitive name match resolves normally.
+    - Multiple distinct IDs sharing the exact same name require clarification.
+    - Non-exact results resolve only when there is a single plausible match;
+      multiple plausible matches require clarification and unrelated results
+      return not_found.
+
+    Returns a dict:
+        {"status": "exact" | "unique_partial" | "ambiguous" | "not_found",
+         "id": entity_id_or_None,
+         "candidates": [{"id": ..., "name": ..., "details": ...}, ...]}
+    """
+    if not results or not isinstance(results, list):
+        return {"status": "not_found", "id": None, "candidates": []}
+
+    stripped = search_term.strip() if isinstance(search_term, str) else ""
+    lowered = stripped.lower()
+
+    entries = []
+    seen_ids = set()
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        data = result.get("data")
+        if not isinstance(data, dict):
+            continue
+        entity_id = data.get("id")
+        if entity_id is None or entity_id in seen_ids:
+            continue
+        seen_ids.add(entity_id)
+        entries.append({
+            "id": entity_id,
+            "name": _extract_search_entry_name(data),
+            "details": _extract_search_entry_details(data),
+        })
+
+    if not entries:
+        return {"status": "not_found", "id": None, "candidates": []}
+
+    # 1. Explicit numeric ID match when a user supplies an ID string.
+    if stripped.isdigit():
+        for entry in entries:
+            if str(entry["id"]) == stripped:
+                return {"status": "exact", "id": entry["id"], "candidates": [entry]}
+
+    # 2. Exact case-insensitive name match.
+    exact_matches = [
+        entry for entry in entries
+        if entry["name"] and entry["name"].lower() == lowered
+    ]
+    if len(exact_matches) == 1:
+        return {"status": "exact", "id": exact_matches[0]["id"], "candidates": exact_matches}
+    if len(exact_matches) > 1:
+        return {"status": "ambiguous", "id": None, "candidates": exact_matches[:5]}
+
+    # 3. Partial/non-exact matches: only accept automatically when there is a
+    # single plausible candidate. Multiple plausible hits ask for clarification.
+    plausible = [
+        entry for entry in entries
+        if entry["name"] and _is_plausible_name_match(lowered, entry["name"])
+    ]
+    if len(plausible) == 1:
+        return {"status": "unique_partial", "id": plausible[0]["id"], "candidates": plausible}
+    if len(plausible) > 1:
+        return {"status": "ambiguous", "id": None, "candidates": plausible[:5]}
+
+    return {"status": "not_found", "id": None, "candidates": []}
 
 
 def _pick_search_id(results, search_term):
-    """Choose one ID from a Blizzard search result list.
+    """Choose one unambiguous ID from a Blizzard search result list, or None.
 
-    Prefer a result whose English name matches the query ignoring case.
-    Otherwise take the first result. Search is imperfect, so the first hit
-    is a fallback, not a guarantee. Returns None when the list is empty.
+    Prefers an explicit numeric ID or unique exact case-insensitive name match,
+    accepts a single plausible partial match, and returns None when results are
+    empty, unrelated, or ambiguous across multiple distinct entity IDs.
     """
-    if not results:
-        return None
-
-    lowered = search_term.strip().lower() if isinstance(search_term, str) else ""
-    for result in results:
-        try:
-            name = result.get("data", {}).get("name", {}).get("en_US")
-        except Exception:
-            name = None
-        if name and name.lower() == lowered:
-            return result.get("data", {}).get("id")
-    return results[0]["data"]["id"]
+    return _analyze_search_results(results, search_term)["id"]
 
 
 def _search_request(url, params, headers):
@@ -197,24 +602,21 @@ def _search_request(url, params, headers):
     auth_header = (headers or {}).get("Authorization", "")
     token = auth_header[7:] if auth_header.startswith("Bearer ") else auth_header
     response = _authorized_get(url, params, token)
-    return response.json().get("results")
+    payload = response.json()
+    if not isinstance(payload, dict):
+        return []
+    return payload.get("results")
 
 
-def search_blizzard(search_term, entity_type, access_token):
-    """Search by name and return the chosen entity ID, or None.
+def search_blizzard_detailed(search_term, entity_type, access_token):
+    """Search by name and return structured status, chosen ID, candidates, and error_kind.
 
-    entity_type is the Blizzard search path piece, such as "item" or "quest".
-    Quest and achievement name search is unreliable, so those types try
-    `name.en_US` first and then plain `name`. Other types try `name.en_US` only.
-
-    Famous items skip the network. Later repeats use search_cache.
-    A blank or whitespace-only name is not a search and must not be sent.
+    Statuses: "exact", "unique_partial", "ambiguous", "not_found", "error".
     """
-    global last_error_was_auth
-    last_error_was_auth = False
+    _reset_lookup_state()
 
     if not isinstance(search_term, str):
-        return None
+        return {"status": "not_found", "id": None, "candidates": [], "error_kind": None}
 
     normalized_type = entity_type.lower() if isinstance(entity_type, str) else str(entity_type)
     # "   " is truthy, so strip before the empty check. Otherwise a blank
@@ -222,79 +624,118 @@ def search_blizzard(search_term, entity_type, access_token):
     stripped_term = search_term.strip()
     normalized_term = stripped_term.lower()
     if not normalized_term:
-        return None
+        return {"status": "not_found", "id": None, "candidates": [], "error_kind": None}
+
     if normalized_type == "item" and normalized_term in famous_items:
         item_id = famous_items[normalized_term]
         key = (normalized_type, normalized_term)
         search_cache[key] = item_id
-        return item_id
+        return {
+            "status": "exact",
+            "id": item_id,
+            "candidates": [{"id": item_id, "name": stripped_term, "details": ""}],
+            "error_kind": None,
+        }
 
     key = (normalized_type, normalized_term)
-    if key in search_cache:
-        return search_cache[key]
+    cached_id = search_cache.get(key)
+    if cached_id is not None:
+        return {
+            "status": "exact",
+            "id": cached_id,
+            "candidates": [{"id": cached_id, "name": stripped_term, "details": ""}],
+            "error_kind": None,
+        }
 
-    url = f"https://us.api.blizzard.com/data/wow/search/{normalized_type}"
+    locale = _blizzard_locale()
+    url = f"{_api_base_url()}/search/{normalized_type}"
     base_params = {
-        "namespace": "static-us",
-        "locale": "en_US",
+        "namespace": _static_namespace(),
+        "locale": locale,
         "_page": 1,
         "_pageSize": 5,
     }
 
     if normalized_type in ["quest", "achievement", "journal-encounter"]:
         search_attempts = (
-            ("name.en_US", "Error during search with name.en_US"),
+            (f"name.{locale}", f"Error during search with name.{locale}"),
             ("name", "Error during search with name"),
         )
     else:
-        search_attempts = (("name.en_US", "Error during search"),)
+        search_attempts = ((f"name.{locale}", "Error during search"),)
 
+    ambiguous_candidates = []
     for name_field, error_prefix in search_attempts:
         headers = {"Authorization": f"Bearer {blizzard_token or access_token}"}
         params = {**base_params, name_field: stripped_term}
         try:
             results = _search_request(url, params, headers)
-            exact_id = _pick_search_id(results, stripped_term)
-            if exact_id is not None:
-                search_cache[key] = exact_id
-                return exact_id
+            analysis = _analyze_search_results(results, stripped_term)
+            if analysis["id"] is not None:
+                search_cache[key] = analysis["id"]
+                return {**analysis, "error_kind": None}
+            if analysis["status"] == "ambiguous" and not ambiguous_candidates:
+                ambiguous_candidates = analysis["candidates"]
         except Exception as e:
-            print(f"{error_prefix}: {e}")
-            if last_error_was_auth:
+            print(f"{error_prefix}: {redact_secrets(e)}")
+            if get_last_error_kind() in ("auth", "rate_limit"):
                 break
-    return None
+
+    if ambiguous_candidates:
+        _record_ambiguous_matches(ambiguous_candidates)
+        return {"status": "ambiguous", "id": None, "candidates": ambiguous_candidates, "error_kind": None}
+    err_kind = get_last_error_kind()
+    if err_kind:
+        return {"status": "error", "id": None, "candidates": [], "error_kind": err_kind}
+    return {"status": "not_found", "id": None, "candidates": [], "error_kind": None}
+
+
+def search_blizzard(search_term, entity_type, access_token):
+    """Search by name and return the chosen entity ID, or None.
+
+    entity_type is the Blizzard search path piece, such as "item" or "quest".
+    Quest, achievement, and encounter name search tries `name.<locale>` first
+    and then plain `name`. Other types try `name.<locale>` only.
+
+    Famous items skip the network. Later repeats use search_cache.
+    Ambiguous multi-match searches return None and record candidates in the
+    request-scoped LookupState so handlers can ask the user to clarify.
+    """
+    return search_blizzard_detailed(search_term, entity_type, access_token)["id"]
 
 
 def _get_entity_data(entity_type, entity_id, access_token):
     """Fetch one static entity document and remember it in data_cache.
 
-    Static data (items, mounts, and so on) rarely changes, so a permanent
+    Static data (items, mounts, and so on) rarely changes, so a bounded TTL
     in-process cache is enough. Item IDs may arrive as 19019 or "19019";
     both must share one cache key or the same item is downloaded twice.
 
-    On any request or JSON error, print a line and return None. The chat
-    loop then tells the model no official data was found.
+    On any request or JSON error, print a sanitized line and return None.
     """
-    global last_error_was_auth
-    last_error_was_auth = False
+    _reset_lookup_state()
 
     if entity_type == "item":
         cache_id = int(str(entity_id).strip()) if str(entity_id).strip().isdigit() else entity_id
     else:
         cache_id = entity_id
     key = (entity_type, cache_id)
-    if key in data_cache:
-        return data_cache[key]
+    cached = data_cache.get(key)
+    if cached is not None:
+        return cached
 
-    url = f"https://us.api.blizzard.com/data/wow/{entity_type}/{entity_id}"
-    params = {"namespace": "static-us", "locale": "en_US"}
+    url = f"{_api_base_url()}/{entity_type}/{entity_id}"
+    params = {"namespace": _static_namespace(), "locale": _blizzard_locale()}
     try:
         response = _authorized_get(url, params, access_token)
         data = response.json()
+        if not isinstance(data, dict):
+            print(f"Error getting {entity_type.replace('-', ' ')} data: expected a JSON object")
+            return None
         data_cache[key] = data
         return data
     except Exception as e:
-        print(f"Error getting {entity_type.replace('-', ' ')} data: {e}")
+        print(f"Error getting {entity_type.replace('-', ' ')} data: {redact_secrets(e)}")
         return None
 
 
@@ -366,29 +807,33 @@ def get_wow_token_price(access_token):
     If the system clock jumps backward, elapsed time is treated as invalid
     and the price is fetched again.
     """
-    global last_error_was_auth
-    last_error_was_auth = False
+    _reset_lookup_state()
 
     now = time.time()
-    if wow_token_cache["data"] is not None and 0 <= (now - wow_token_cache["timestamp"]) < WOW_TOKEN_CACHE_TTL_SECONDS:
-        return wow_token_cache["data"]
+    with _wow_token_lock:
+        if wow_token_cache["data"] is not None and 0 <= (now - wow_token_cache["timestamp"]) < WOW_TOKEN_CACHE_TTL_SECONDS:
+            return wow_token_cache["data"]
 
-    url = "https://us.api.blizzard.com/data/wow/token/"
-    params = {"namespace": "dynamic-us", "locale": "en_US"}
+    url = f"{_api_base_url()}/token/"
+    params = {"namespace": _dynamic_namespace(), "locale": _blizzard_locale()}
     try:
         response = _authorized_get(url, params, access_token)
         data = response.json()
+        if not isinstance(data, dict):
+            print("Error: Invalid WoW Token response payload")
+            return None
         price_in_copper = data.get("price")
         if not isinstance(price_in_copper, (int, float)) or price_in_copper <= 0:
             print("Error: Invalid or missing price in WoW Token response")
             return None
         price_in_gold = int(price_in_copper) // 10000
         result = {"price": price_in_gold, "raw_data": data}
-        wow_token_cache["data"] = result
-        wow_token_cache["timestamp"] = now
+        with _wow_token_lock:
+            wow_token_cache["data"] = result
+            wow_token_cache["timestamp"] = now
         return result
     except Exception as e:
-        print(f"Error getting WoW Token price: {e}")
+        print(f"Error getting WoW Token price: {redact_secrets(e)}")
         return None
 
 
@@ -416,20 +861,20 @@ _GENERIC_REPUTATION_TERMS = frozenset({
 
 
 def _get_static_document(path, cache_key, access_token):
-    """GET a static-us Game Data document and remember it in data_cache.
+    """GET a static Game Data document and remember it in data_cache.
 
     path is the piece after /data/wow/, such as playable-race/index.
     cache_key is the data_cache tuple. Returns a dict, or None on HTTP,
-    JSON, or type errors so handlers can show a not-found message.
+    JSON, or type errors so handlers can show a not-found or error message.
     """
-    global last_error_was_auth
-    last_error_was_auth = False
+    _reset_lookup_state()
 
-    if cache_key in data_cache:
-        return data_cache[cache_key]
+    cached = data_cache.get(cache_key)
+    if cached is not None:
+        return cached
 
-    url = f"https://us.api.blizzard.com/data/wow/{path}"
-    params = {"namespace": "static-us", "locale": "en_US"}
+    url = f"{_api_base_url()}/{path}"
+    params = {"namespace": _static_namespace(), "locale": _blizzard_locale()}
     try:
         response = _authorized_get(url, params, access_token)
         data = response.json()
@@ -439,7 +884,7 @@ def _get_static_document(path, cache_key, access_token):
         data_cache[cache_key] = data
         return data
     except Exception as e:
-        print(f"Error getting {path.replace('-', ' ')} data: {e}")
+        print(f"Error getting {path.replace('-', ' ')} data: {redact_secrets(e)}")
         return None
 
 
@@ -603,8 +1048,8 @@ def lookup_static_ids(search_term, entity_type, access_token):
         return []
 
     cache_key = ("index-lookup", entity_type, normalized_term)
-    if cache_key in search_cache:
-        cached = search_cache[cache_key]
+    cached = search_cache.get(cache_key)
+    if cached is not None:
         return list(cached) if isinstance(cached, list) else []
 
     index_data = get_index_data(entity_type, access_token)
@@ -632,10 +1077,10 @@ def list_index_names(entity_type, access_token):
 
 def lookup_journal_encounter_ids(search_term, access_token):
     """Resolve a boss/encounter name via Search, then the encounter index."""
-    found = search_blizzard(search_term, "journal-encounter", access_token)
-    if found is not None:
-        return [found]
-    if last_error_was_auth:
+    outcome = search_blizzard_detailed(search_term, "journal-encounter", access_token)
+    if outcome["id"] is not None:
+        return [outcome["id"]]
+    if outcome["status"] in ("ambiguous", "error"):
         return []
     return lookup_static_ids(search_term, "journal-encounter", blizzard_token or access_token)
 

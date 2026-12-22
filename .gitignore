@@ -1,12 +1,16 @@
-# Ignore environment variables
+# Ignore environment variables and local secrets
 .env
+.env.*
+!.env.example
 .venv/
+venv/
 
-# Ignore Python cache
+# Ignore Python cache and local logs
 __pycache__/
 *.pyc
 *.pyo
 *.pyd
+*.log
 
 # Ignore local OS and test artifacts
 .DS_Store

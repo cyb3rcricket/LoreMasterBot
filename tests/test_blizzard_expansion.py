@@ -833,7 +833,7 @@ def test_routing_reputation_levels(monkeypatch):
 
 
 def test_routing_arthas_must_not_become_a_creature_biography(monkeypatch):
-    """Arthas is not a creature-biography lookup. Empty Blizzard data must stay empty."""
+    """Arthas is not a creature-biography lookup. Empty Blizzard data must not invoke a 2nd model pass."""
     monkeypatch.setattr("requests.get", _route_get([
         ("/search/creature", {"results": []}),
     ]))
@@ -847,12 +847,12 @@ def test_routing_arthas_must_not_become_a_creature_biography(monkeypatch):
     tool_entry = next(item for item in bot.history if item.get("role") == "tool")
     assert "NO OFFICIAL DATA FOUND" in tool_entry["content"]
     assert "Menethil" in tool_entry["content"]
-    second_messages = mock_create.call_args_list[1].kwargs["messages"]
-    tool_messages = [message for message in second_messages if message.get("role") == "tool"]
-    assert tool_messages
-    assert "NO OFFICIAL DATA FOUND" in tool_messages[0]["content"]
-    system = second_messages[0]["content"].lower()
-    assert "does not provide the requested lore biography" in system
+    assert mock_create.call_count == 1
+    first_system = mock_create.call_args_list[0].kwargs["messages"][0]["content"].lower()
+    assert "does not provide the requested lore biography" in first_system
+    final_reply = bot.history[-1]["content"]
+    assert "Arthas Menethil" in final_reply
+    assert "couldn't find an official record" in final_reply.lower()
     assert "arthas" not in _schema("search_creature")["parameters"]["properties"]["search_term"]["description"].lower()
 
 
@@ -1156,9 +1156,9 @@ def test_search_achievement_category_unknown_name_returns_not_found(monkeypatch)
     assert mock_get.call_args.args[0].endswith("/data/wow/achievement-category/index")
 
 
-@pytest.mark.parametrize("status", [500, 401])
+@pytest.mark.parametrize("status", [500, 404, 401])
 def test_search_achievement_category_failed_index_returns_not_found_or_auth(status, monkeypatch):
-    """A failed achievement-category index matches existing index-tool failure text."""
+    """A failed achievement-category index distinguishes 401 auth, 500 temporary, and 404 not-found."""
     blizzard.blizzard_token = None
     blizzard.last_error_was_auth = False
     monkeypatch.setattr("requests.get", MagicMock(return_value=_json_response({}, status=status)))
@@ -1167,6 +1167,9 @@ def test_search_achievement_category_failed_index_returns_not_found_or_auth(stat
 
     if status == 401:
         assert result == handlers._auth_failed("achievement category")
+        assert "NO OFFICIAL DATA FOUND" not in result
+    elif status == 500:
+        assert result == handlers._temporary_failure("achievement category")
         assert "NO OFFICIAL DATA FOUND" not in result
     else:
         assert result == handlers._not_found("Quests")
@@ -1220,9 +1223,9 @@ def test_search_item_class_unknown_name_returns_not_found(monkeypatch):
     _assert_urls_exclude(mock_get, "/data/wow/search/item")
 
 
-@pytest.mark.parametrize("status", [500, 401])
+@pytest.mark.parametrize("status", [500, 404, 401])
 def test_search_item_class_failed_index_returns_not_found_or_auth(status, monkeypatch):
-    """A failed item-class index matches existing index-tool failure text."""
+    """A failed item-class index distinguishes 401 auth, 500 temporary, and 404 not-found."""
     blizzard.blizzard_token = None
     blizzard.last_error_was_auth = False
     item_name_search = MagicMock()
@@ -1236,6 +1239,9 @@ def test_search_item_class_failed_index_returns_not_found_or_auth(status, monkey
     _assert_urls_exclude(mock_get, "/data/wow/search/item")
     if status == 401:
         assert result == handlers._auth_failed("item class")
+        assert "NO OFFICIAL DATA FOUND" not in result
+    elif status == 500:
+        assert result == handlers._temporary_failure("item class")
         assert "NO OFFICIAL DATA FOUND" not in result
     else:
         assert result == handlers._not_found("Weapon")
@@ -1292,9 +1298,9 @@ def test_search_item_appearance_set_unknown_name_returns_not_found(monkeypatch):
     _assert_urls_exclude(mock_get, "/data/wow/item-set/")
 
 
-@pytest.mark.parametrize("status", [500, 401])
+@pytest.mark.parametrize("status", [500, 404, 401])
 def test_search_item_appearance_set_failed_index_returns_not_found_or_auth(status, monkeypatch):
-    """A failed appearance-set index matches existing index-tool failure text."""
+    """A failed appearance-set index distinguishes 401 auth, 500 temporary, and 404 not-found."""
     blizzard.blizzard_token = None
     blizzard.last_error_was_auth = False
     item_set_search = MagicMock()
@@ -1311,6 +1317,9 @@ def test_search_item_appearance_set_failed_index_returns_not_found_or_auth(statu
     _assert_urls_exclude(mock_get, "/data/wow/item-set/")
     if status == 401:
         assert result == handlers._auth_failed("item appearance set")
+        assert "NO OFFICIAL DATA FOUND" not in result
+    elif status == 500:
+        assert result == handlers._temporary_failure("item appearance set")
         assert "NO OFFICIAL DATA FOUND" not in result
     else:
         assert result == handlers._not_found("Battleplate of the Highlord")
