@@ -14,7 +14,7 @@ When you ask a question like *"Tell me about Thunderfury"*, the app does **not**
 3. Python hands the exact official JSON record back to the AI model.
 4. The AI model summarizes only what came back in that official record, in character as the Loremaster's Companion.
 
-If the model refuses to call a tool on a factual question, LoreMasterBot blocks the unverified reply instead of showing a hallucinated answer. If Blizzard returns several plausible matches (like searching `"Blade"`), LoreMasterBot asks you to clarify rather than silently guessing the first result.
+If the model refuses to call a tool on a factual question, LoreMasterBot blocks the unverified reply instead of showing a hallucinated answer. If every requested lookup fails (not found, API outage, rate limit, auth failure, invalid args, unknown tool) or returns multiple matching Blizzard records (including multiple distinct IDs that share the same exact name), LoreMasterBot returns an application-controlled clarification or failure response directly without giving the second model call a chance to invent lore.
 
 ---
 
@@ -22,10 +22,10 @@ If the model refuses to call a tool on a factual question, LoreMasterBot blocks 
 
 - **`main.py` & `web.py`** — Thin entry points. `main.py` starts the terminal CLI; `web.py` starts the Gradio web app. Keeping entry points thin makes the core modules easy to test without starting a server.
 - **`src/config.py`** — Central settings and safety rules. Loads environment variables and `.env`, configures the AI provider (`ollama`, `gemini`, or `custom`), enforces resource limits (prompt length, output tokens, history turns, rate limits), checks hosted-mode auth requirements, and redacts secrets before anything is printed to logs.
-- **`src/api/blizzard.py`** — The only file that talks to Blizzard's servers. Manages OAuth tokens, searches entities, fetches official JSON records, disambiguates search results, retries transient errors safely, and stores recent responses in a bounded in-memory TTL cache.
+- **`src/api/blizzard.py`** — The only file that talks to Blizzard's servers. Manages thread-safe OAuth tokens, stores per-lookup errors and ambiguity candidates in request-scoped `ContextVar` state (so concurrent web requests never collide), disambiguates search results (including duplicate exact names), retries transient errors safely, and stores recent responses in a locked bounded TTL cache.
 - **`src/tools/schemas.py`** — The "menu" of 29 tools (items, creatures, quests, mounts, bosses, spells, playable races/classes/specs, professions, factions, WoW Token price, housing decor/rooms, etc.) described in OpenAI tool-calling JSON schema format.
-- **`src/tools/handlers.py`** — The bridge between AI tool names and `src/api/blizzard.py`. Validates inputs, runs the matching Blizzard lookup, trims huge payloads so they fit the model's context window, and clearly labels whether a lookup succeeded, was ambiguous, wasn't found, was rate-limited, failed authentication, or hit a temporary outage.
-- **`src/bot.py`** — The conversation engine. Coordinates the two-pass AI workflow, builds the OpenAI-compatible client, enforces tool usage on factual prompts, keeps multi-tool history valid for the Chat Completions protocol, and trims older turns cleanly.
+- **`src/tools/handlers.py`** — The bridge between AI tool names and `src/api/blizzard.py`. Runs each lookup inside an isolated `lookup_scope()`, validates inputs, trims huge payloads so they fit the model's context window, and clearly labels whether a lookup succeeded, was ambiguous (with IDs and verified details), wasn't found, was rate-limited, failed authentication, or hit a temporary outage.
+- **`src/bot.py`** — The conversation engine. Coordinates the two-pass AI workflow, builds the OpenAI-compatible client, enforces tool usage on factual prompts, returns verified application-controlled messages when all lookups fail or need clarification (and appends verified notes on mixed outcomes), keeps multi-tool history valid for the Chat Completions protocol, and trims older turns cleanly.
 - **`src/web.py`** — The Gradio web interface. Provides the 8-bit campfire Search-to-Chat UI, password login for hosted mode, per-session isolated history (`gr.State`), per-session rate throttling, request queueing, and mobile/iPad responsive layout.
 
 ---
@@ -36,7 +36,7 @@ Blizzard's Game Data API uses **OAuth 2.0 Client Credentials** (machine-to-machi
 1. At startup, `src/api/blizzard.py` sends `BLIZZARD_CLIENT_ID` and `BLIZZARD_CLIENT_SECRET` via HTTP POST to `https://oauth.battle.net/token` with `grant_type=client_credentials`.
 2. Blizzard returns a short-lived **Bearer access token** and its lifetime (`expires_in`).
 3. Every Game Data request sends `Authorization: Bearer <token>`.
-4. Before each tool call, `ensure_valid_token()` checks the expiration timestamp and refreshes the token **60 seconds early**. If Blizzard still returns HTTP `401 Unauthorized` (for example, a revoked token), `_authorized_get()` clears the dead token, refreshes once, and retries the request once.
+4. Before each tool call, `ensure_valid_token()` checks the expiration timestamp under a thread lock (`_token_lock`) and refreshes the token **60 seconds early**. If Blizzard still returns HTTP `401 Unauthorized`, `_authorized_get()` coordinates refresh under the lock (reusing any newer token another concurrent request already obtained) and retries once.
 
 ---
 
@@ -44,8 +44,8 @@ Blizzard's Game Data API uses **OAuth 2.0 Client Credentials** (machine-to-machi
 
 The AI model **never calls Blizzard directly** and never sees your Blizzard credentials:
 1. **Pass 1 (Tool Selection)**: `src/bot.py` sends your message + `SYSTEM_PROMPT` + `TOOL_SCHEMAS`. For greetings or `"help"`, it sets `tool_choice="none"`. For factual questions, it sets `tool_choice="required"`.
-2. **Tool Execution**: The model replies with structured `tool_calls` (for example, `search_item_by_name({"search_term": "Thunderfury"})`). Python validates the arguments, runs the handler, and gets back official text.
-3. **Pass 2 (Grounded Answer)**: Python appends one assistant message recording all tool calls, followed by one `role="tool"` message per result (linked by `tool_call_id`), then calls the model a second time **without** tools so it writes the final answer strictly from the returned Blizzard data.
+2. **Tool Execution**: The model replies with structured `tool_calls` (for example, `search_item_by_name({"search_term": "Thunderfury"})`). Python validates the arguments, runs the handler, and classifies each outcome.
+3. **Pass 2 (Grounded Answer or Deterministic Fallback)**: Python appends one assistant message recording all tool calls, followed by one `role="tool"` message per result (linked by `tool_call_id`). If **all** lookups failed or were ambiguous, Python returns a deterministic application-controlled answer directly. If at least one lookup succeeded, Python calls the model a second time **without** tools to summarize the verified records, appending a concise verified note for any unsuccessful sibling lookup.
 
 Because `openai` Chat Completions is an industry-standard wire format, the exact same loop works with local Ollama, Google Gemini, OpenAI, xAI/Grok, or Groq simply by changing the base URL, API key, and model name.
 

@@ -174,6 +174,7 @@ def test_blizzard_timeout_reports_temporary_unavailable_not_missing(monkeypatch)
 
 def test_blizzard_401_refreshes_token_and_succeeds(monkeypatch):
     """An expired token triggers a single refresh and succeeds on retry."""
+    blizzard.blizzard_token = "stale_token"
     resp_401 = _mock_http_response({}, status_code=401)
     resp_200 = _mock_http_response({"id": 19019, "name": "Thunderfury"})
     mock_get = MagicMock(side_effect=[resp_401, resp_200])
@@ -283,18 +284,36 @@ def test_unsupported_tool_calling_model_returns_clear_message(monkeypatch):
     assert "tool-calling" in reply.lower()
 
 
-def test_invalid_tool_arguments_and_max_tokens_passed(monkeypatch):
-    """Malformed tool arguments are caught safely and max_tokens is sent on both calls."""
+def test_invalid_tool_arguments_returns_controlled_error_without_second_pass(monkeypatch):
+    """Malformed tool arguments return an application-controlled error without a 2nd model call."""
     bad_call = bot.ToolCall(id="call_bad_args", name="lookup_item", arguments="{not valid json")
     first_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[bad_call]))])
-    second_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Could not parse that.", tool_calls=None))])
+    second_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="FABRICATED LORE", tool_calls=None))])
     mock_create = MagicMock(side_effect=[first_resp, second_resp])
     monkeypatch.setattr(bot.client.chat.completions, "create", mock_create)
 
     reply, updated_history = bot.process_user_turn("item 19019", conversation_history=[], use_spinner=False)
 
-    assert reply == "Could not parse that."
+    assert mock_create.call_count == 1
+    assert "FABRICATED LORE" not in reply
+    assert "invalid tool arguments" in reply.lower()
     assert any(m.get("role") == "tool" and "Error parsing tool arguments" in m.get("content", "") for m in updated_history)
+    assert mock_create.call_args_list[0].kwargs["max_tokens"] == app_config.LLM_MAX_TOKENS
+
+
+def test_successful_tool_turn_passes_max_tokens_on_both_calls(monkeypatch):
+    """A successful lookup passes max_tokens on both the tool-selection and final model calls."""
+    good_call = bot.ToolCall(id="call_ok_item", name="lookup_item", arguments='{"item_id": "19019"}')
+    first_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[good_call]))])
+    second_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="Thunderfury is legendary.", tool_calls=None))])
+    mock_create = MagicMock(side_effect=[first_resp, second_resp])
+    monkeypatch.setattr(bot.client.chat.completions, "create", mock_create)
+    monkeypatch.setattr("requests.get", MagicMock(return_value=_mock_http_response({"id": 19019, "name": "Thunderfury"})))
+
+    reply, _ = bot.process_user_turn("item 19019", conversation_history=[], use_spinner=False)
+
+    assert reply == "Thunderfury is legendary."
+    assert mock_create.call_count == 2
     assert mock_create.call_args_list[0].kwargs["max_tokens"] == app_config.LLM_MAX_TOKENS
     assert mock_create.call_args_list[1].kwargs["max_tokens"] == app_config.LLM_MAX_TOKENS
 
@@ -456,3 +475,319 @@ def test_provider_status_html_escapes_model_name(monkeypatch):
     badge_html = web._provider_status_html()
     assert "<script>" not in badge_html
     assert "&lt;script&gt;" in badge_html
+
+
+# ============================================================================
+# 5. Request-Scoped Concurrency Isolation, Locked Cache & Token Refresh
+# ============================================================================
+
+def test_overlapping_concurrent_lookups_keep_isolated_error_and_ambiguity_state(monkeypatch):
+    """Simultaneous handler calls on different threads must not overwrite each other's outcomes."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    barrier = threading.Barrier(5, timeout=5)
+    monkeypatch.setattr("time.sleep", MagicMock())
+    monkeypatch.setattr(blizzard, "get_access_token", MagicMock(return_value=(None, None)))
+
+    def routed_get(url, params=None, headers=None, timeout=None):
+        term = (params or {}).get("name.en_US", "")
+        if url.endswith("/item/19019"):
+            barrier.wait()
+            return _mock_http_response({"id": 19019, "name": "Thunderfury"})
+        if url.endswith("/item/40100"):
+            if not getattr(routed_get, "seen_401", False):
+                routed_get.seen_401 = True
+                barrier.wait()
+            return _mock_http_response({}, status_code=401)
+        if url.endswith("/item/42900"):
+            if not getattr(routed_get, "seen_429", False):
+                routed_get.seen_429 = True
+                barrier.wait()
+            return _mock_http_response({}, status_code=429)
+        if term == "MissingBlade":
+            barrier.wait()
+            return _mock_http_response({"results": []})
+        if term == "AmbiguousBlade":
+            barrier.wait()
+            return _mock_http_response({
+                "results": [
+                    {"data": {"id": 101, "name": {"en_US": "AmbiguousBlade Alpha"}}},
+                    {"data": {"id": 202, "name": {"en_US": "AmbiguousBlade Beta"}}},
+                ]
+            })
+        raise AssertionError(f"Unexpected URL: {url} params={params}")
+
+    monkeypatch.setattr("requests.get", routed_get)
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        f_ok = pool.submit(handlers.handle_lookup_item, {"item_id": "19019"}, "mock_token")
+        f_401 = pool.submit(handlers.handle_lookup_item, {"item_id": "40100"}, "mock_token")
+        f_429 = pool.submit(handlers.handle_lookup_item, {"item_id": "42900"}, "mock_token")
+        f_404 = pool.submit(handlers.handle_search_item_by_name, {"search_term": "MissingBlade"}, "mock_token")
+        f_amb = pool.submit(handlers.handle_search_item_by_name, {"search_term": "AmbiguousBlade"}, "mock_token")
+
+        res_ok = f_ok.result(timeout=5)
+        res_401 = f_401.result(timeout=5)
+        res_429 = f_429.result(timeout=5)
+        res_404 = f_404.result(timeout=5)
+        res_amb = f_amb.result(timeout=5)
+
+    assert "Item data received:" in res_ok and "Thunderfury" in res_ok
+    assert "authentication failed" in res_401.lower() and "NO OFFICIAL DATA FOUND" not in res_401
+    assert "RATE LIMITED (HTTP 429)" in res_429 and "NO OFFICIAL DATA FOUND" not in res_429
+    assert "NO OFFICIAL DATA FOUND" in res_404 and "AMBIGUOUS" not in res_404
+    assert "AMBIGUOUS MATCHES" in res_amb and "AmbiguousBlade Alpha (ID: 101)" in res_amb
+
+
+def test_concurrent_401_refresh_reuses_single_fresh_token(monkeypatch):
+    """Two threads hitting 401 simultaneously refresh OAuth once and both succeed."""
+    from concurrent.futures import ThreadPoolExecutor
+    import threading
+
+    blizzard.blizzard_token = "stale_token"
+    blizzard.token_expiry = 9999999999.0
+    barrier = threading.Barrier(2, timeout=5)
+    refresh_calls = []
+
+    def fake_get_access_token():
+        refresh_calls.append(1)
+        return ("fresh_shared_token", 3600)
+
+    def routed_get(url, params=None, headers=None, timeout=None):
+        auth = (headers or {}).get("Authorization", "")
+        if auth == "Bearer stale_token":
+            barrier.wait()
+            return _mock_http_response({}, status_code=401)
+        assert auth == "Bearer fresh_shared_token"
+        item_id = int(url.rsplit("/", 1)[-1])
+        return _mock_http_response({"id": item_id, "name": f"Item {item_id}"})
+
+    monkeypatch.setattr(blizzard, "get_access_token", fake_get_access_token)
+    monkeypatch.setattr("requests.get", routed_get)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(handlers.handle_lookup_item, {"item_id": "1001"}, "stale_token")
+        f2 = pool.submit(handlers.handle_lookup_item, {"item_id": "1002"}, "stale_token")
+        r1 = f1.result(timeout=5)
+        r2 = f2.result(timeout=5)
+
+    assert len(refresh_calls) == 1
+    assert blizzard.blizzard_token == "fresh_shared_token"
+    assert "Item 1001" in r1
+    assert "Item 1002" in r2
+
+
+def test_bounded_ttl_cache_is_thread_safe_under_concurrent_eviction():
+    """Concurrent writes and reads on BoundedTTLCache must not raise or corrupt state."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache = blizzard.BoundedTTLCache(maxsize=16, ttl_seconds=60.0)
+
+    def worker(worker_id):
+        for i in range(50):
+            key = (worker_id, i)
+            cache[key] = i
+            _ = cache.get(key)
+            _ = key in cache
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(worker, wid) for wid in range(4)]
+        for f in futures:
+            f.result(timeout=5)
+
+    assert len(cache) <= 16
+
+
+# ============================================================================
+# 6. Duplicate Exact-Name Disambiguation
+# ============================================================================
+
+def test_duplicate_exact_name_distinct_ids_requires_clarification_with_details(monkeypatch):
+    """Multiple distinct entity IDs sharing the exact same name must ask for clarification."""
+    results = [
+        {
+            "data": {
+                "id": 133,
+                "name": {"en_US": "Fireball"},
+                "quality": {"name": {"en_US": "Epic"}},
+                "item_class": {"name": {"en_US": "Weapon"}},
+                "level": 60,
+            }
+        },
+        {
+            "data": {
+                "id": 9001,
+                "name": {"en_US": "Fireball"},
+                "quality": {"name": {"en_US": "Rare"}},
+                "item_class": {"name": {"en_US": "Consumable"}},
+                "level": 20,
+            }
+        },
+    ]
+    monkeypatch.setattr("requests.get", MagicMock(return_value=_mock_http_response({"results": results})))
+
+    result = handlers.handle_search_item_by_name({"search_term": "fireball"}, "token")
+
+    assert "AMBIGUOUS MATCHES" in result
+    assert "Fireball (ID: 133, Epic, Weapon, Item Level 60)" in result
+    assert "Fireball (ID: 9001, Rare, Consumable, Item Level 20)" in result
+    assert ("item", "fireball") not in blizzard.search_cache
+
+
+def test_duplicate_representations_of_same_id_deduplicate_and_resolve():
+    """Duplicate rows with the same entity ID must deduplicate and resolve cleanly."""
+    results = [
+        {"data": {"id": 133, "name": {"en_US": "Fireball"}}},
+        {"data": {"id": 133, "name": {"en_US": "Fireball"}}},
+    ]
+    analysis = blizzard._analyze_search_results(results, "Fireball")
+    assert analysis["status"] == "exact"
+    assert analysis["id"] == 133
+
+
+def test_explicit_numeric_id_resolves_even_with_duplicate_exact_names():
+    """Explicit numeric ID input resolves directly even when multiple entries share a name."""
+    results = [
+        {"data": {"id": 133, "name": {"en_US": "Fireball"}}},
+        {"data": {"id": 9001, "name": {"en_US": "Fireball"}}},
+    ]
+    analysis = blizzard._analyze_search_results(results, "9001")
+    assert analysis["status"] == "exact"
+    assert analysis["id"] == 9001
+
+
+# ============================================================================
+# 7. Deterministic Factual Response Enforcement & Mixed Tool Outcomes
+# ============================================================================
+
+@pytest.mark.parametrize(
+    "case_name,tool_call,mock_get_behavior,expected_substring",
+    [
+        (
+            "invalid_args",
+            bot.ToolCall(id="call_inv", name="lookup_item", arguments="{bad json"),
+            None,
+            "invalid tool arguments",
+        ),
+        (
+            "unknown_tool",
+            bot.ToolCall(id="call_unk", name="invented_tool", arguments='{"search_term": "Arthas"}'),
+            None,
+            "unsupported tool",
+        ),
+        (
+            "missing_record",
+            bot.ToolCall(id="call_miss", name="search_item_by_name", arguments='{"search_term": "NonexistentRelic"}'),
+            lambda *a, **k: _mock_http_response({"results": []}),
+            "couldn't find an official record for 'NonexistentRelic'",
+        ),
+        (
+            "auth_failure",
+            bot.ToolCall(id="call_auth", name="lookup_item", arguments='{"item_id": "19019"}'),
+            lambda *a, **k: _mock_http_response({}, status_code=401),
+            "authentication failed",
+        ),
+        (
+            "temporary_failure",
+            bot.ToolCall(id="call_tmp", name="lookup_item", arguments='{"item_id": "19019"}'),
+            lambda *a, **k: (_ for _ in ()).throw(requests.exceptions.Timeout("timed out")),
+            "temporarily unavailable",
+        ),
+        (
+            "rate_limit",
+            bot.ToolCall(id="call_429", name="lookup_item", arguments='{"item_id": "19019"}'),
+            lambda *a, **k: _mock_http_response({}, status_code=429),
+            "rate-limiting",
+        ),
+        (
+            "ambiguous_search",
+            bot.ToolCall(id="call_amb", name="search_item_by_name", arguments='{"search_term": "Fireball"}'),
+            lambda *a, **k: _mock_http_response({
+                "results": [
+                    {"data": {"id": 133, "name": {"en_US": "Fireball"}, "quality": {"name": {"en_US": "Epic"}}}},
+                    {"data": {"id": 9001, "name": {"en_US": "Fireball"}, "quality": {"name": {"en_US": "Rare"}}}},
+                ]
+            }),
+            "Fireball (ID: 133, Epic)",
+        ),
+    ],
+)
+def test_failed_or_ambiguous_factual_lookup_blocks_second_pass_fabrication(
+    case_name, tool_call, mock_get_behavior, expected_substring, monkeypatch
+):
+    """When all factual tool lookups fail or need clarification, never let pass 2 fabricate lore."""
+    import json
+
+    monkeypatch.setattr("time.sleep", MagicMock())
+    monkeypatch.setattr(blizzard, "get_access_token", MagicMock(return_value=(None, None)))
+    if mock_get_behavior is not None:
+        monkeypatch.setattr("requests.get", mock_get_behavior)
+
+    first_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tool_call]))])
+    hallucinated_second = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="FABRICATED LORE FROM MEMORY", tool_calls=None))]
+    )
+    mock_create = MagicMock(side_effect=[first_resp, hallucinated_second])
+    monkeypatch.setattr(bot.client.chat.completions, "create", mock_create)
+
+    reply, updated_history = bot.process_user_turn(f"Tell me about {case_name}", conversation_history=[], use_spinner=False)
+
+    assert mock_create.call_count == 1
+    assert "FABRICATED LORE FROM MEMORY" not in reply
+    assert expected_substring.lower() in reply.lower()
+    assert [m["role"] for m in updated_history] == ["user", "assistant", "tool", "assistant"]
+    assert json.dumps(updated_history)
+
+
+def test_handler_exception_blocks_second_pass_fabrication(monkeypatch):
+    """If the only tool handler raises an unhandled exception, pass 2 must not fabricate lore."""
+    call = bot.ToolCall(id="call_exc", name="search_creature", arguments='{"search_term": "Ragnaros"}')
+    first_resp = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call]))])
+    hallucinated_second = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="FABRICATED RAGNAROS BIO", tool_calls=None))]
+    )
+    mock_create = MagicMock(side_effect=[first_resp, hallucinated_second])
+    monkeypatch.setattr(bot.client.chat.completions, "create", mock_create)
+    monkeypatch.setitem(bot.TOOL_HANDLERS, "search_creature", MagicMock(side_effect=RuntimeError("boom")))
+
+    reply, updated_history = bot.process_user_turn("Who is Ragnaros?", conversation_history=[], use_spinner=False)
+
+    assert mock_create.call_count == 1
+    assert "FABRICATED RAGNAROS BIO" not in reply
+    assert "something went wrong" in reply.lower()
+    assert [m["role"] for m in updated_history] == ["user", "assistant", "tool", "assistant"]
+
+
+def test_mixed_successful_and_failed_lookups_preserve_evidence_and_report_missing(monkeypatch):
+    """When one real lookup succeeds and a sibling fails, preserve evidence and disclose the gap."""
+    call_ok = bot.ToolCall(id="call_mix_ok", name="lookup_item", arguments='{"item_id": "19019"}')
+    call_missing = bot.ToolCall(id="call_mix_miss", name="search_item_by_name", arguments='{"search_term": "GhostRelic"}')
+
+    def routed_get(url, params=None, headers=None, timeout=None):
+        if url.endswith("/item/19019"):
+            return _mock_http_response({"id": 19019, "name": "Thunderfury, Blessed Blade of the Windseeker"})
+        return _mock_http_response({"results": []})
+
+    monkeypatch.setattr("requests.get", routed_get)
+
+    first_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[call_ok, call_missing]))]
+    )
+    second_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="Thunderfury is Item ID 19019.", tool_calls=None))]
+    )
+    mock_create = MagicMock(side_effect=[first_resp, second_resp])
+    monkeypatch.setattr(bot.client.chat.completions, "create", mock_create)
+
+    reply, updated_history = bot.process_user_turn(
+        "Compare item 19019 and GhostRelic",
+        conversation_history=[],
+        use_spinner=False,
+    )
+
+    assert mock_create.call_count == 2
+    assert "Thunderfury is Item ID 19019." in reply
+    assert "Note:" in reply
+    assert "GhostRelic" in reply
+    assert [m["role"] for m in updated_history] == ["user", "assistant", "tool", "tool", "assistant"]

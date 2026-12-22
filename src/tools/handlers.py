@@ -168,7 +168,11 @@ def _ambiguous_matches(term, noun, candidates):
     for entry in candidates[:5]:
         name = entry.get("name") or "Unknown"
         entity_id = entry.get("id")
-        formatted.append(f"{name} (ID: {entity_id})")
+        details = entry.get("details")
+        if details:
+            formatted.append(f"{name} (ID: {entity_id}, {details})")
+        else:
+            formatted.append(f"{name} (ID: {entity_id})")
     joined = "; ".join(formatted)
     return (
         f"TOOL RESULT: AMBIGUOUS MATCHES for '{term}'. Multiple official {noun} records matched in the "
@@ -177,26 +181,17 @@ def _ambiguous_matches(term, noun, candidates):
     )
 
 
-def _reset_blizzard_error_flags():
-    """Reset per-call Blizzard error and disambiguation flags safely."""
-    blizzard_api.last_error_was_auth = False
-    if hasattr(blizzard_api, "last_error_kind"):
-        blizzard_api.last_error_kind = None
-    if hasattr(blizzard_api, "last_ambiguous_matches"):
-        blizzard_api.last_ambiguous_matches = []
-
-
-def _not_found_or_auth_failed(term, noun, *, as_item_id=False):
-    """Return ambiguity, auth, rate-limit, temporary-error, or not-found text."""
-    ambiguous = getattr(blizzard_api, "last_ambiguous_matches", None) or []
-    if ambiguous:
-        return _ambiguous_matches(term, noun, ambiguous)
-    error_kind = getattr(blizzard_api, "last_error_kind", None)
-    if getattr(blizzard_api, "last_error_was_auth", False) or error_kind == "auth":
+def _not_found_or_auth_failed(term, noun, *, as_item_id=False, error_kind=None, ambiguous=None):
+    """Return ambiguity, auth, rate-limit, temporary-error, or not-found text from request-scoped state."""
+    candidates = ambiguous if ambiguous is not None else blizzard_api.get_last_ambiguous_matches()
+    if candidates:
+        return _ambiguous_matches(term, noun, candidates)
+    kind = error_kind if error_kind is not None else blizzard_api.get_last_error_kind()
+    if kind == "auth":
         return _auth_failed(noun)
-    if error_kind == "rate_limit":
+    if kind == "rate_limit":
         return _rate_limited(noun)
-    if error_kind == "temporary":
+    if kind == "temporary":
         return _temporary_failure(noun)
     return _not_found(term, as_item_id=as_item_id)
 
@@ -210,25 +205,25 @@ def _search_and_fetch(function_args, access_token, entity_type, fetch_fn, result
     """
     if not access_token:
         return _unavailable(noun)
-    _reset_blizzard_error_flags()
-    search_term = function_args.get("search_term") if isinstance(function_args, dict) else None
-    if (
-        entity_type != "item"
-        and isinstance(search_term, str)
-        and search_term.strip().isdigit()
-    ):
-        direct_data = fetch_fn(int(search_term.strip()), blizzard_api.blizzard_token or access_token)
-        if direct_data:
-            return _cap_tool_result(f"{result_label} data received: ", direct_data)
-        if getattr(blizzard_api, "last_error_was_auth", False) or getattr(blizzard_api, "last_error_kind", None):
+    with blizzard_api.lookup_scope():
+        search_term = function_args.get("search_term") if isinstance(function_args, dict) else None
+        if (
+            entity_type != "item"
+            and isinstance(search_term, str)
+            and search_term.strip().isdigit()
+        ):
+            direct_data = fetch_fn(int(search_term.strip()), blizzard_api.blizzard_token or access_token)
+            if direct_data:
+                return _cap_tool_result(f"{result_label} data received: ", direct_data)
+            if blizzard_api.get_last_error_kind() is not None:
+                return _not_found_or_auth_failed(search_term, noun)
+        entity_id = search_blizzard(search_term, entity_type, access_token)
+        if not entity_id:
             return _not_found_or_auth_failed(search_term, noun)
-    entity_id = search_blizzard(search_term, entity_type, access_token)
-    if not entity_id:
-        return _not_found_or_auth_failed(search_term, noun)
-    data = fetch_fn(entity_id, blizzard_api.blizzard_token or access_token)
-    if not data:
-        return _not_found_or_auth_failed(search_term, noun)
-    return _cap_tool_result(f"{result_label} data received: ", data)
+        data = fetch_fn(entity_id, blizzard_api.blizzard_token or access_token)
+        if not data:
+            return _not_found_or_auth_failed(search_term, noun)
+        return _cap_tool_result(f"{result_label} data received: ", data)
 
 
 def handle_search_creature(function_args, access_token):
@@ -243,16 +238,16 @@ def handle_lookup_item(function_args, access_token):
     """
     if not access_token:
         return _unavailable("item")
-    _reset_blizzard_error_flags()
-    if not isinstance(function_args, dict):
-        return _not_found("None", as_item_id=True)
-    item_id = function_args.get("item_id")
-    if item_id is None or not str(item_id).strip() or not str(item_id).strip().isdigit():
-        return _not_found(item_id, as_item_id=True)
-    item_data = get_item_data(item_id, access_token)
-    if not item_data:
-        return _not_found_or_auth_failed(item_id, "item", as_item_id=True)
-    return _cap_tool_result("Item data received: ", item_data)
+    with blizzard_api.lookup_scope():
+        if not isinstance(function_args, dict):
+            return _not_found("None", as_item_id=True)
+        item_id = function_args.get("item_id")
+        if item_id is None or not str(item_id).strip() or not str(item_id).strip().isdigit():
+            return _not_found(item_id, as_item_id=True)
+        item_data = get_item_data(item_id, access_token)
+        if not item_data:
+            return _not_found_or_auth_failed(item_id, "item", as_item_id=True)
+        return _cap_tool_result("Item data received: ", item_data)
 
 
 def handle_search_item_by_name(function_args, access_token):
@@ -344,38 +339,38 @@ def _index_search_and_fetch(
     """
     if not access_token:
         return _unavailable(noun)
-    _reset_blizzard_error_flags()
-    if not isinstance(function_args, dict):
-        return _not_found("None")
-    search_term = _empty_search_term(function_args)
-    if search_term is None:
-        return _not_found(function_args.get("search_term") if isinstance(function_args, dict) else None)
+    with blizzard_api.lookup_scope():
+        if not isinstance(function_args, dict):
+            return _not_found("None")
+        search_term = _empty_search_term(function_args)
+        if search_term is None:
+            return _not_found(function_args.get("search_term") if isinstance(function_args, dict) else None)
 
-    if overview_terms and search_term.strip().lower() in overview_terms:
-        names = list_index_names(entity_type, access_token)
-        if not names:
+        if overview_terms and search_term.strip().lower() in overview_terms:
+            names = list_index_names(entity_type, access_token)
+            if not names:
+                return _not_found_or_auth_failed(search_term, noun)
+            return _cap_tool_result(f"{result_label} index received: ", names)
+
+        resolver = resolve_ids or lookup_static_ids
+        if resolver is lookup_static_ids:
+            entity_ids = lookup_static_ids(search_term, entity_type, access_token)
+        else:
+            entity_ids = resolver(search_term, access_token)
+        if not entity_ids:
             return _not_found_or_auth_failed(search_term, noun)
-        return _cap_tool_result(f"{result_label} index received: ", names)
 
-    resolver = resolve_ids or lookup_static_ids
-    if resolver is lookup_static_ids:
-        entity_ids = lookup_static_ids(search_term, entity_type, access_token)
-    else:
-        entity_ids = resolver(search_term, access_token)
-    if not entity_ids:
-        return _not_found_or_auth_failed(search_term, noun)
-
-    payloads = []
-    for entity_id in entity_ids:
-        data = fetch_fn(entity_id, blizzard_api.blizzard_token or access_token)
-        if not data:
-            continue
-        if media_type:
-            data = with_official_media(data, media_type, entity_id, blizzard_api.blizzard_token or access_token)
-        payloads.append(data)
-    if not payloads:
-        return _not_found_or_auth_failed(search_term, noun)
-    return _format_payloads(result_label, payloads)
+        payloads = []
+        for entity_id in entity_ids:
+            data = fetch_fn(entity_id, blizzard_api.blizzard_token or access_token)
+            if not data:
+                continue
+            if media_type:
+                data = with_official_media(data, media_type, entity_id, blizzard_api.blizzard_token or access_token)
+            payloads.append(data)
+        if not payloads:
+            return _not_found_or_auth_failed(search_term, noun)
+        return _format_payloads(result_label, payloads)
 
 
 def handle_search_journal_encounter(function_args, access_token):
@@ -444,37 +439,37 @@ def handle_search_profession(function_args, access_token):
     """Look up a profession and attach media plus a matching skill-tier if named."""
     if not access_token:
         return _unavailable("profession")
-    _reset_blizzard_error_flags()
-    if not isinstance(function_args, dict):
-        return _not_found("None")
-    search_term = _empty_search_term(function_args)
-    if search_term is None:
-        return _not_found(function_args.get("search_term"))
-    if search_term.strip().lower() in {"profession", "professions"}:
-        names = list_index_names("profession", access_token)
-        if not names:
+    with blizzard_api.lookup_scope():
+        if not isinstance(function_args, dict):
+            return _not_found("None")
+        search_term = _empty_search_term(function_args)
+        if search_term is None:
+            return _not_found(function_args.get("search_term"))
+        if search_term.strip().lower() in {"profession", "professions"}:
+            names = list_index_names("profession", access_token)
+            if not names:
+                return _not_found_or_auth_failed(search_term, "profession")
+            return _cap_tool_result("Profession index received: ", names)
+
+        profession_ids = lookup_static_ids(search_term, "profession", access_token)
+        if not profession_ids:
             return _not_found_or_auth_failed(search_term, "profession")
-        return _cap_tool_result("Profession index received: ", names)
 
-    profession_ids = lookup_static_ids(search_term, "profession", access_token)
-    if not profession_ids:
-        return _not_found_or_auth_failed(search_term, "profession")
-
-    payloads = []
-    for profession_id in profession_ids:
-        current_token = blizzard_api.blizzard_token or access_token
-        data = get_profession_data(profession_id, current_token)
-        if not data:
-            continue
-        data = with_official_media(data, "profession", profession_id, blizzard_api.blizzard_token or current_token)
-        skill_tier = maybe_matching_skill_tier(data, search_term, blizzard_api.blizzard_token or current_token)
-        if skill_tier:
-            data = dict(data)
-            data["official_skill_tier"] = skill_tier
-        payloads.append(data)
-    if not payloads:
-        return _not_found_or_auth_failed(search_term, "profession")
-    return _format_payloads("Profession", payloads)
+        payloads = []
+        for profession_id in profession_ids:
+            current_token = blizzard_api.blizzard_token or access_token
+            data = get_profession_data(profession_id, current_token)
+            if not data:
+                continue
+            data = with_official_media(data, "profession", profession_id, blizzard_api.blizzard_token or current_token)
+            skill_tier = maybe_matching_skill_tier(data, search_term, blizzard_api.blizzard_token or current_token)
+            if skill_tier:
+                data = dict(data)
+                data["official_skill_tier"] = skill_tier
+            payloads.append(data)
+        if not payloads:
+            return _not_found_or_auth_failed(search_term, "profession")
+        return _format_payloads("Profession", payloads)
 
 
 def handle_search_item_set(function_args, access_token):
@@ -491,115 +486,127 @@ def handle_search_item_set(function_args, access_token):
 def handle_search_reputation_tiers(function_args, access_token):
     if not access_token:
         return _unavailable("reputation tiers")
-    _reset_blizzard_error_flags()
-    if not isinstance(function_args, dict):
-        return _not_found("None")
-    search_term = _empty_search_term(function_args)
-    if search_term is None:
-        return _not_found(function_args.get("search_term"))
-    data = find_reputation_tiers(search_term, access_token)
-    if not data:
-        return _not_found_or_auth_failed(search_term, "reputation tiers")
-    return _cap_tool_result("Reputation tiers data received: ", data)
+    with blizzard_api.lookup_scope():
+        if not isinstance(function_args, dict):
+            return _not_found("None")
+        search_term = _empty_search_term(function_args)
+        if search_term is None:
+            return _not_found(function_args.get("search_term"))
+        data = find_reputation_tiers(search_term, access_token)
+        if not data:
+            return _not_found_or_auth_failed(search_term, "reputation tiers")
+        return _cap_tool_result("Reputation tiers data received: ", data)
 
 
 def handle_search_creature_family(function_args, access_token):
     """Resolve a creature family or creature type from the official indexes."""
     if not access_token:
         return _unavailable("creature family")
-    _reset_blizzard_error_flags()
-    if not isinstance(function_args, dict):
-        return _not_found("None")
-    search_term = _empty_search_term(function_args)
-    if search_term is None:
-        return _not_found(function_args.get("search_term"))
+    with blizzard_api.lookup_scope():
+        if not isinstance(function_args, dict):
+            return _not_found("None")
+        search_term = _empty_search_term(function_args)
+        if search_term is None:
+            return _not_found(function_args.get("search_term"))
 
-    query = search_term.strip().lower()
-    family_overview = {"creature family", "creature families", "pet family", "pet families", "families"}
-    type_overview = {"creature type", "creature types", "types"}
-    if query in family_overview:
-        names = list_index_names("creature-family", access_token)
-        return (
-            _cap_tool_result("Creature family index received: ", names)
-            if names
-            else _not_found_or_auth_failed(search_term, "creature family")
-        )
-    if query in type_overview:
-        names = list_index_names("creature-type", access_token)
-        return (
-            _cap_tool_result("Creature type index received: ", names)
-            if names
-            else _not_found_or_auth_failed(search_term, "creature type")
-        )
+        query = search_term.strip().lower()
+        family_overview = {"creature family", "creature families", "pet family", "pet families", "families"}
+        type_overview = {"creature type", "creature types", "types"}
+        if query in family_overview:
+            names = list_index_names("creature-family", access_token)
+            return (
+                _cap_tool_result("Creature family index received: ", names)
+                if names
+                else _not_found_or_auth_failed(search_term, "creature family")
+            )
+        if query in type_overview:
+            names = list_index_names("creature-type", access_token)
+            return (
+                _cap_tool_result("Creature type index received: ", names)
+                if names
+                else _not_found_or_auth_failed(search_term, "creature type")
+            )
 
-    payloads = []
-    family_ids = lookup_static_ids(search_term, "creature-family", access_token)
-    for family_id in family_ids:
-        current_token = blizzard_api.blizzard_token or access_token
-        data = get_creature_family_data(family_id, current_token)
-        if data:
-            payloads.append(with_official_media(data, "creature-family", family_id, blizzard_api.blizzard_token or current_token))
-    type_ids = lookup_static_ids(search_term, "creature-type", blizzard_api.blizzard_token or access_token)
-    for type_id in type_ids:
-        data = get_creature_type_data(type_id, blizzard_api.blizzard_token or access_token)
-        if data:
-            payloads.append(data)
-    if not payloads:
-        return _not_found_or_auth_failed(search_term, "creature family")
-    return _format_payloads("Creature family or type", payloads)
+        payloads = []
+        first_error = None
+        family_ids = lookup_static_ids(search_term, "creature-family", access_token)
+        first_error = first_error or blizzard_api.get_last_error_kind()
+        for family_id in family_ids:
+            current_token = blizzard_api.blizzard_token or access_token
+            data = get_creature_family_data(family_id, current_token)
+            if data:
+                payloads.append(with_official_media(data, "creature-family", family_id, blizzard_api.blizzard_token or current_token))
+            else:
+                first_error = first_error or blizzard_api.get_last_error_kind()
+        type_ids = lookup_static_ids(search_term, "creature-type", blizzard_api.blizzard_token or access_token)
+        first_error = first_error or blizzard_api.get_last_error_kind()
+        for type_id in type_ids:
+            data = get_creature_type_data(type_id, blizzard_api.blizzard_token or access_token)
+            if data:
+                payloads.append(data)
+            else:
+                first_error = first_error or blizzard_api.get_last_error_kind()
+        if not payloads:
+            return _not_found_or_auth_failed(search_term, "creature family", error_kind=first_error)
+        return _format_payloads("Creature family or type", payloads)
 
 
 def handle_search_quest_group(function_args, access_token):
     """Resolve a quest area, category, or type from the official indexes."""
     if not access_token:
         return _unavailable("quest group")
-    _reset_blizzard_error_flags()
-    if not isinstance(function_args, dict):
-        return _not_found("None")
-    search_term = _empty_search_term(function_args)
-    if search_term is None:
-        return _not_found(function_args.get("search_term"))
+    with blizzard_api.lookup_scope():
+        if not isinstance(function_args, dict):
+            return _not_found("None")
+        search_term = _empty_search_term(function_args)
+        if search_term is None:
+            return _not_found(function_args.get("search_term"))
 
-    query = search_term.strip().lower()
-    overview_map = {
-        "quest area": ("quest/area", "Quest area"),
-        "quest areas": ("quest/area", "Quest area"),
-        "quest category": ("quest/category", "Quest category"),
-        "quest categories": ("quest/category", "Quest category"),
-        "quest type": ("quest/type", "Quest type"),
-        "quest types": ("quest/type", "Quest type"),
-    }
-    if query in overview_map:
-        entity_type, label = overview_map[query]
-        names = list_index_names(entity_type, access_token)
-        return (
-            _cap_tool_result(f"{label} index received: ", names)
-            if names
-            else _not_found_or_auth_failed(search_term, "quest group")
+        query = search_term.strip().lower()
+        overview_map = {
+            "quest area": ("quest/area", "Quest area"),
+            "quest areas": ("quest/area", "Quest area"),
+            "quest category": ("quest/category", "Quest category"),
+            "quest categories": ("quest/category", "Quest category"),
+            "quest type": ("quest/type", "Quest type"),
+            "quest types": ("quest/type", "Quest type"),
+        }
+        if query in overview_map:
+            entity_type, label = overview_map[query]
+            names = list_index_names(entity_type, access_token)
+            return (
+                _cap_tool_result(f"{label} index received: ", names)
+                if names
+                else _not_found_or_auth_failed(search_term, "quest group")
+            )
+
+        lookups = (
+            ("quest/area", get_quest_area_data, "Quest area"),
+            ("quest/category", get_quest_category_data, "Quest category"),
+            ("quest/type", get_quest_type_data, "Quest type"),
         )
-
-    lookups = (
-        ("quest/area", get_quest_area_data, "Quest area"),
-        ("quest/category", get_quest_category_data, "Quest category"),
-        ("quest/type", get_quest_type_data, "Quest type"),
-    )
-    payloads = []
-    labels = []
-    for entity_type, fetch_fn, label in lookups:
-        for entity_id in lookup_static_ids(search_term, entity_type, blizzard_api.blizzard_token or access_token):
-            data = fetch_fn(entity_id, blizzard_api.blizzard_token or access_token)
-            if data:
-                payloads.append(data)
-                labels.append(label)
-    if not payloads:
-        return _not_found_or_auth_failed(search_term, "quest group")
-    if len(payloads) == 1:
-        return _cap_tool_result(f"{labels[0]} data received: ", payloads[0])
-    labeled = [
-        {**payload, "official_group_kind": label} if isinstance(payload, dict) else payload
-        for payload, label in zip(payloads, labels)
-    ]
-    return _cap_tool_result(f"Quest group data received ({len(payloads)} matches): ", labeled)
+        payloads = []
+        labels = []
+        first_error = None
+        for entity_type, fetch_fn, label in lookups:
+            ids = lookup_static_ids(search_term, entity_type, blizzard_api.blizzard_token or access_token)
+            first_error = first_error or blizzard_api.get_last_error_kind()
+            for entity_id in ids:
+                data = fetch_fn(entity_id, blizzard_api.blizzard_token or access_token)
+                if data:
+                    payloads.append(data)
+                    labels.append(label)
+                else:
+                    first_error = first_error or blizzard_api.get_last_error_kind()
+        if not payloads:
+            return _not_found_or_auth_failed(search_term, "quest group", error_kind=first_error)
+        if len(payloads) == 1:
+            return _cap_tool_result(f"{labels[0]} data received: ", payloads[0])
+        labeled = [
+            {**payload, "official_group_kind": label} if isinstance(payload, dict) else payload
+            for payload, label in zip(payloads, labels)
+        ]
+        return _cap_tool_result(f"Quest group data received ({len(payloads)} matches): ", labeled)
 
 
 # New families only. The current tools keep their own handlers.
@@ -705,18 +712,18 @@ def handle_get_wow_token_price(function_args, access_token):
     """Return the current token price in gold, or a clear failure string."""
     if not access_token:
         return "The Blizzard API is currently unavailable, so I cannot look up the WoW Token price."
-    _reset_blizzard_error_flags()
-    token_data = get_wow_token_price(access_token)
-    if token_data and "price" in token_data:
-        return f"WoW Token price received: Current price is {token_data['price']:,} gold."
-    error_kind = getattr(blizzard_api, "last_error_kind", None)
-    if getattr(blizzard_api, "last_error_was_auth", False) or error_kind == "auth":
-        return _auth_failed("WoW Token price")
-    if error_kind == "rate_limit":
-        return _rate_limited("WoW Token price")
-    if error_kind == "temporary":
-        return _temporary_failure("WoW Token price")
-    return "Could not retrieve current WoW Token price."
+    with blizzard_api.lookup_scope():
+        token_data = get_wow_token_price(access_token)
+        if token_data and "price" in token_data:
+            return f"WoW Token price received: Current price is {token_data['price']:,} gold."
+        error_kind = blizzard_api.get_last_error_kind()
+        if error_kind == "auth":
+            return _auth_failed("WoW Token price")
+        if error_kind == "rate_limit":
+            return _rate_limited("WoW Token price")
+        if error_kind == "temporary":
+            return _temporary_failure("WoW Token price")
+        return "Could not retrieve current WoW Token price."
 
 
 # TOOL_HANDLERS dictionary: maps tool names to handler functions

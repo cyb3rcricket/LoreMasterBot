@@ -23,7 +23,7 @@ This document transparently lists what LoreMasterBot **cannot** guarantee and wh
 ## 3. AI Model & Factual Grounding Boundaries
 
 - **Tool-capable model required**: LoreMasterBot relies on OpenAI-style function/tool calling (`tool_choice="required"` for factual queries). Models that do not support tool calling cannot perform official Blizzard lookups and will trigger the friendly fallback error.
-- **Reduced—not eliminated—hallucination risk**: Enforcing tool calls and blocking unverified non-tool responses prevents pure-memory answers, and multi-match disambiguation prevents silent wrong-entity guesses. However, an LLM can still occasionally misread, omit, or embellish sparse fields returned by Blizzard's API.
+- **Reduced—not eliminated—hallucination risk**: Enforcing tool calls, blocking unverified non-tool responses, requiring clarification when multiple distinct entity IDs match (including duplicate exact names), and returning deterministic application-controlled responses when every lookup fails dramatically reduce invented lore. However, when official data IS returned and summarized by the second model pass, an LLM can still occasionally misread, omit, or embellish sparse fields.
 - **No story/novel biographies**: Blizzard's official Game Data API stores structured in-game entities (items, quests, encounters, spells, factions, races, classes, professions), not narrative lore biographies.
 
 ---

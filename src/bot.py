@@ -544,6 +544,181 @@ def initialize_bot():
     _authenticate_blizzard()
 
 
+_AMBIGUOUS_CANDIDATES_RE = re.compile(
+    r"Blizzard API:\s*(.+?)\.\s*You MUST NOT",
+    re.DOTALL,
+)
+
+
+def _extract_query_label(function_args):
+    """Return a concise human-readable query label from parsed tool arguments."""
+    if not isinstance(function_args, dict):
+        return ""
+    search_term = function_args.get("search_term")
+    if isinstance(search_term, str) and search_term.strip():
+        return search_term.strip()
+    item_id = function_args.get("item_id")
+    if item_id is not None and str(item_id).strip():
+        return f"item ID {str(item_id).strip()}"
+    return ""
+
+
+def _classify_tool_outcome(tool_result, *, status_override=None, function_name="", query_label=""):
+    """Classify one tool execution into a verified outcome dictionary."""
+    text = str(tool_result or "")
+    if status_override:
+        kind = status_override
+    elif text.startswith("TOOL RESULT: AMBIGUOUS MATCHES"):
+        kind = "ambiguous"
+    elif text.startswith("TOOL RESULT: BLIZZARD API RATE LIMITED"):
+        kind = "rate_limit"
+    elif text.startswith("Blizzard API authentication failed"):
+        kind = "auth_error"
+    elif (
+        text.startswith("TOOL RESULT: BLIZZARD API TEMPORARILY UNAVAILABLE")
+        or text.startswith("The Blizzard API is currently unavailable")
+        or text == "Could not retrieve current WoW Token price."
+    ):
+        kind = "temporary_error"
+    elif text.startswith("TOOL RESULT: NO OFFICIAL DATA FOUND"):
+        kind = "not_found"
+    else:
+        kind = "success"
+
+    candidates = []
+    if kind == "ambiguous":
+        match = _AMBIGUOUS_CANDIDATES_RE.search(text)
+        if match:
+            candidates = [part.strip() for part in match.group(1).split(";") if part.strip()]
+
+    return {
+        "kind": kind,
+        "function_name": function_name,
+        "query": query_label,
+        "candidates": candidates,
+        "raw": text,
+    }
+
+
+def _format_failure_outcome(outcome):
+    """Build a verified, application-controlled message for one unsuccessful outcome."""
+    kind = outcome["kind"]
+    query = outcome["query"]
+    candidates = outcome["candidates"]
+
+    if kind == "ambiguous":
+        header = (
+            f"Multiple official Blizzard records matched '{query}', friend. Which one did you mean?"
+            if query
+            else "Multiple official Blizzard records matched your search, friend. Which one did you mean?"
+        )
+        if candidates:
+            bullets = "\n".join(f"- {item}" for item in candidates)
+            return f"{header}\n{bullets}"
+        return f"{header} Please include the exact name or official numeric ID."
+    if kind == "auth_error":
+        return (
+            "Blizzard API authentication failed right now, so I couldn't verify official records "
+            "for that request."
+        )
+    if kind == "rate_limit":
+        return (
+            "Blizzard's Game Data API is temporarily rate-limiting requests right now, friend. "
+            "Please wait a moment and try again."
+        )
+    if kind == "temporary_error":
+        return (
+            "Blizzard's Game Data API is temporarily unavailable right now, friend. "
+            "Please try again in a moment."
+        )
+    if kind == "not_found":
+        if query:
+            return (
+                f"I couldn't find an official record for '{query}' in Blizzard's Game Data API, "
+                "friend, so I won't guess from memory. Would you like to ask about something else in Azeroth?"
+            )
+        return (
+            "I couldn't find an official record for that in Blizzard's Game Data API, friend, "
+            "so I won't guess from memory. Would you like to ask about something else in Azeroth?"
+        )
+    if kind == "invalid_args":
+        return (
+            "I couldn't complete that Blizzard lookup because the AI model supplied invalid tool "
+            "arguments. Try asking again with a specific World of Warcraft name or numeric item ID."
+        )
+    if kind == "unknown_tool":
+        return (
+            "I couldn't complete that lookup because the AI model requested an unsupported tool. "
+            "Try asking about a specific World of Warcraft item, creature, quest, spell, mount, "
+            "boss, race, class, profession, or faction."
+        )
+    return (
+        "Something went wrong while checking Blizzard's official records for that lookup, friend. "
+        "Please try again in a moment."
+    )
+
+
+def _build_failed_retrieval_response(outcomes):
+    """Combine one or more unsuccessful outcomes without calling the second model pass."""
+    messages = []
+    seen = set()
+    for outcome in outcomes:
+        msg = _format_failure_outcome(outcome)
+        if msg not in seen:
+            seen.add(msg)
+            messages.append(msg)
+    return "\n\n".join(messages)
+
+
+def _build_mixed_failure_note(failed_outcomes):
+    """Build concise verified notes for failed/ambiguous sibling lookups alongside valid evidence."""
+    notes = []
+    seen = set()
+    for outcome in failed_outcomes:
+        kind = outcome["kind"]
+        query = outcome["query"]
+        if kind == "ambiguous":
+            cand_text = "; ".join(outcome["candidates"])
+            note = (
+                f"Multiple official Blizzard records matched '{query}': {cand_text}. "
+                "Please specify which ID or exact name you meant."
+                if query and cand_text
+                else _format_failure_outcome(outcome)
+            )
+        elif kind == "not_found":
+            note = (
+                f"No official Blizzard record was found for '{query}'."
+                if query
+                else "One requested lookup returned no official Blizzard record."
+            )
+        elif kind == "rate_limit":
+            note = "Blizzard's API rate-limited one lookup; please wait a moment before retrying it."
+        elif kind == "auth_error":
+            note = "Blizzard API authentication failed for one lookup."
+        elif kind == "temporary_error":
+            note = "Blizzard's API was temporarily unavailable for one lookup."
+        elif kind == "invalid_args":
+            note = "One additional tool request had invalid arguments and could not be verified."
+        elif kind == "unknown_tool":
+            note = "One additional tool request named an unsupported tool and could not be verified."
+        else:
+            note = "One additional Blizzard lookup encountered an internal error and could not be verified."
+        if note not in seen:
+            seen.add(note)
+            notes.append(note)
+    return " ".join(notes)
+
+
+def _append_mixed_failure_note(response, failed_outcomes):
+    """Ensure failed/ambiguous sibling outcomes are accurately communicated alongside valid evidence."""
+    if not failed_outcomes:
+        return response
+    note = _build_mixed_failure_note(failed_outcomes)
+    if not note:
+        return response
+    return f"{response.rstrip()}\n\nNote: {note}"
+
+
 def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
     """Execute one full user turn using the passed-in history list.
 
@@ -619,6 +794,7 @@ def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
         try:
             assistant_tool_calls = []
             tool_results = []
+            tool_outcomes = []
 
             for tool_call in tool_calls:
                 fn = getattr(tool_call, "function", None)
@@ -626,6 +802,7 @@ def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
                 raw_arguments = getattr(fn, "arguments", None) if fn is not None else None
                 function_name = raw_name if isinstance(raw_name, str) else str(raw_name)
                 function_args, stored_arguments = _normalize_tool_arguments(raw_arguments)
+                query_label = _extract_query_label(function_args)
 
                 call_id = tool_call.id if getattr(tool_call, "id", None) else f"call_{uuid.uuid4().hex}"
                 assistant_tool_calls.append(
@@ -637,8 +814,10 @@ def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
                     )
                 )
 
+                status_override = None
                 if fn is None or function_args is None or not isinstance(function_args, dict):
                     tool_result = "Error parsing tool arguments."
+                    status_override = "invalid_args"
                 elif isinstance(raw_name, str) and raw_name in TOOL_HANDLERS:
                     access_token = ensure_valid_token()
                     # Isolate handler crashes so one bad tool does not
@@ -648,9 +827,19 @@ def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
                     except Exception as e:
                         print(f"Error executing tool {function_name}: {app_config.redact_secrets(e)}")
                         tool_result = f"Error executing tool: {function_name}"
+                        status_override = "handler_exception"
                 else:
                     tool_result = f"Unknown tool: {function_name}"
+                    status_override = "unknown_tool"
 
+                tool_outcomes.append(
+                    _classify_tool_outcome(
+                        tool_result,
+                        status_override=status_override,
+                        function_name=function_name,
+                        query_label=query_label,
+                    )
+                )
                 tool_results.append({
                     "role": "tool",
                     "content": tool_result,
@@ -667,27 +856,39 @@ def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
             for result_entry in tool_results:
                 active_history.append(result_entry)
 
-            # Second model call: the model now sees official tool data and
-            # must write the in-character answer from that data only.
-            try:
-                final_completion = client.chat.completions.create(
-                    messages=[{"role": "system", "content": SYSTEM_PROMPT}] + active_history,
-                    model=active_model,
-                    max_tokens=app_config.LLM_MAX_TOKENS,
-                    timeout=LLM_REQUEST_TIMEOUT,
-                )
-                final_message = _extract_completion_message(final_completion)
-                response = _message_text(final_message)
-                if (not response or not response.strip()) and parse_tool_calls(final_message):
-                    response = (
-                        "I could not finish consulting the official records in a single pass, friend. "
-                        "Try asking about one specific detail at a time."
+            successful_outcomes = [o for o in tool_outcomes if o["kind"] == "success"]
+            failed_outcomes = [o for o in tool_outcomes if o["kind"] != "success"]
+
+            if not successful_outcomes:
+                # Every requested factual lookup failed or requires clarification.
+                # Return a verified application-controlled response directly so the
+                # second model pass cannot fabricate unsupported lore.
+                response = _build_failed_retrieval_response(failed_outcomes)
+            else:
+                # Second model call: at least one lookup succeeded, so let the model
+                # present the official tool data naturally, then append verified
+                # notes for any unsuccessful sibling lookups.
+                try:
+                    final_completion = client.chat.completions.create(
+                        messages=[{"role": "system", "content": SYSTEM_PROMPT}] + active_history,
+                        model=active_model,
+                        max_tokens=app_config.LLM_MAX_TOKENS,
+                        timeout=LLM_REQUEST_TIMEOUT,
                     )
-            except (EOFError, KeyboardInterrupt):
-                raise
-            except Exception as e:
-                print(f"Error communicating with AI provider: {app_config.redact_secrets(e)}")
-                response = _format_provider_error(e)
+                    final_message = _extract_completion_message(final_completion)
+                    response = _message_text(final_message)
+                    if (not response or not response.strip()) and parse_tool_calls(final_message):
+                        response = (
+                            "I could not finish consulting the official records in a single pass, friend. "
+                            "Try asking about one specific detail at a time."
+                        )
+                    elif response and isinstance(response, str) and response.strip() and failed_outcomes:
+                        response = _append_mixed_failure_note(response, failed_outcomes)
+                except (EOFError, KeyboardInterrupt):
+                    raise
+                except Exception as e:
+                    print(f"Error communicating with AI provider: {app_config.redact_secrets(e)}")
+                    response = _format_provider_error(e)
         finally:
             if spinner:
                 spinner.stop()

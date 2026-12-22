@@ -833,7 +833,7 @@ def test_routing_reputation_levels(monkeypatch):
 
 
 def test_routing_arthas_must_not_become_a_creature_biography(monkeypatch):
-    """Arthas is not a creature-biography lookup. Empty Blizzard data must stay empty."""
+    """Arthas is not a creature-biography lookup. Empty Blizzard data must not invoke a 2nd model pass."""
     monkeypatch.setattr("requests.get", _route_get([
         ("/search/creature", {"results": []}),
     ]))
@@ -847,12 +847,12 @@ def test_routing_arthas_must_not_become_a_creature_biography(monkeypatch):
     tool_entry = next(item for item in bot.history if item.get("role") == "tool")
     assert "NO OFFICIAL DATA FOUND" in tool_entry["content"]
     assert "Menethil" in tool_entry["content"]
-    second_messages = mock_create.call_args_list[1].kwargs["messages"]
-    tool_messages = [message for message in second_messages if message.get("role") == "tool"]
-    assert tool_messages
-    assert "NO OFFICIAL DATA FOUND" in tool_messages[0]["content"]
-    system = second_messages[0]["content"].lower()
-    assert "does not provide the requested lore biography" in system
+    assert mock_create.call_count == 1
+    first_system = mock_create.call_args_list[0].kwargs["messages"][0]["content"].lower()
+    assert "does not provide the requested lore biography" in first_system
+    final_reply = bot.history[-1]["content"]
+    assert "Arthas Menethil" in final_reply
+    assert "couldn't find an official record" in final_reply.lower()
     assert "arthas" not in _schema("search_creature")["parameters"]["properties"]["search_term"]["description"].lower()
 
 
