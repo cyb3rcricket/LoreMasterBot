@@ -144,15 +144,65 @@ def _auth_failed(noun):
     )
 
 
+def _rate_limited(noun):
+    """Tell the model Blizzard rate-limited requests rather than claiming not found."""
+    return (
+        f"TOOL RESULT: BLIZZARD API RATE LIMITED (HTTP 429). I cannot look up {noun} "
+        "information right now because Blizzard is temporarily throttling requests. "
+        "Tell the user to wait a moment and try again. Do NOT invent lore or claim the record does not exist."
+    )
+
+
+def _temporary_failure(noun):
+    """Tell the model Blizzard had a temporary timeout/5xx/network failure."""
+    return (
+        f"TOOL RESULT: BLIZZARD API TEMPORARILY UNAVAILABLE. A temporary network or server error "
+        f"prevented looking up {noun} information right now. Tell the user Blizzard's API is "
+        "temporarily unavailable and ask them to try again shortly. Do NOT invent lore or claim the record does not exist."
+    )
+
+
+def _ambiguous_matches(term, noun, candidates):
+    """Build a strict clarification tool result listing official matching candidates."""
+    formatted = []
+    for entry in candidates[:5]:
+        name = entry.get("name") or "Unknown"
+        entity_id = entry.get("id")
+        formatted.append(f"{name} (ID: {entity_id})")
+    joined = "; ".join(formatted)
+    return (
+        f"TOOL RESULT: AMBIGUOUS MATCHES for '{term}'. Multiple official {noun} records matched in the "
+        f"Blizzard API: {joined}. You MUST NOT guess which one the user meant or invent extra details. "
+        "Politely list these exact official matches and ask the user which one they want to explore."
+    )
+
+
+def _reset_blizzard_error_flags():
+    """Reset per-call Blizzard error and disambiguation flags safely."""
+    blizzard_api.last_error_was_auth = False
+    if hasattr(blizzard_api, "last_error_kind"):
+        blizzard_api.last_error_kind = None
+    if hasattr(blizzard_api, "last_ambiguous_matches"):
+        blizzard_api.last_ambiguous_matches = []
+
+
 def _not_found_or_auth_failed(term, noun, *, as_item_id=False):
-    """Return an auth-failure string when the lookup failed with 401, else not-found."""
-    if getattr(blizzard_api, "last_error_was_auth", False):
+    """Return ambiguity, auth, rate-limit, temporary-error, or not-found text."""
+    ambiguous = getattr(blizzard_api, "last_ambiguous_matches", None) or []
+    if ambiguous:
+        return _ambiguous_matches(term, noun, ambiguous)
+    error_kind = getattr(blizzard_api, "last_error_kind", None)
+    if getattr(blizzard_api, "last_error_was_auth", False) or error_kind == "auth":
         return _auth_failed(noun)
+    if error_kind == "rate_limit":
+        return _rate_limited(noun)
+    if error_kind == "temporary":
+        return _temporary_failure(noun)
     return _not_found(term, as_item_id=as_item_id)
 
 
 def _search_and_fetch(function_args, access_token, entity_type, fetch_fn, result_label, noun):
-    """Shared path for name search → ID fetch → success or not-found text.
+    """Shared path for name search → ID fetch → success, clarification, or error text.
 
     Most name-search tools do the same four steps. lookup_item and
     get_wow_token_price stay separate because they do not follow this
@@ -160,8 +210,18 @@ def _search_and_fetch(function_args, access_token, entity_type, fetch_fn, result
     """
     if not access_token:
         return _unavailable(noun)
-    blizzard_api.last_error_was_auth = False
+    _reset_blizzard_error_flags()
     search_term = function_args.get("search_term") if isinstance(function_args, dict) else None
+    if (
+        entity_type != "item"
+        and isinstance(search_term, str)
+        and search_term.strip().isdigit()
+    ):
+        direct_data = fetch_fn(int(search_term.strip()), blizzard_api.blizzard_token or access_token)
+        if direct_data:
+            return _cap_tool_result(f"{result_label} data received: ", direct_data)
+        if getattr(blizzard_api, "last_error_was_auth", False) or getattr(blizzard_api, "last_error_kind", None):
+            return _not_found_or_auth_failed(search_term, noun)
     entity_id = search_blizzard(search_term, entity_type, access_token)
     if not entity_id:
         return _not_found_or_auth_failed(search_term, noun)
@@ -183,7 +243,7 @@ def handle_lookup_item(function_args, access_token):
     """
     if not access_token:
         return _unavailable("item")
-    blizzard_api.last_error_was_auth = False
+    _reset_blizzard_error_flags()
     if not isinstance(function_args, dict):
         return _not_found("None", as_item_id=True)
     item_id = function_args.get("item_id")
@@ -284,7 +344,7 @@ def _index_search_and_fetch(
     """
     if not access_token:
         return _unavailable(noun)
-    blizzard_api.last_error_was_auth = False
+    _reset_blizzard_error_flags()
     if not isinstance(function_args, dict):
         return _not_found("None")
     search_term = _empty_search_term(function_args)
@@ -384,7 +444,7 @@ def handle_search_profession(function_args, access_token):
     """Look up a profession and attach media plus a matching skill-tier if named."""
     if not access_token:
         return _unavailable("profession")
-    blizzard_api.last_error_was_auth = False
+    _reset_blizzard_error_flags()
     if not isinstance(function_args, dict):
         return _not_found("None")
     search_term = _empty_search_term(function_args)
@@ -431,7 +491,7 @@ def handle_search_item_set(function_args, access_token):
 def handle_search_reputation_tiers(function_args, access_token):
     if not access_token:
         return _unavailable("reputation tiers")
-    blizzard_api.last_error_was_auth = False
+    _reset_blizzard_error_flags()
     if not isinstance(function_args, dict):
         return _not_found("None")
     search_term = _empty_search_term(function_args)
@@ -447,7 +507,7 @@ def handle_search_creature_family(function_args, access_token):
     """Resolve a creature family or creature type from the official indexes."""
     if not access_token:
         return _unavailable("creature family")
-    blizzard_api.last_error_was_auth = False
+    _reset_blizzard_error_flags()
     if not isinstance(function_args, dict):
         return _not_found("None")
     search_term = _empty_search_term(function_args)
@@ -493,7 +553,7 @@ def handle_search_quest_group(function_args, access_token):
     """Resolve a quest area, category, or type from the official indexes."""
     if not access_token:
         return _unavailable("quest group")
-    blizzard_api.last_error_was_auth = False
+    _reset_blizzard_error_flags()
     if not isinstance(function_args, dict):
         return _not_found("None")
     search_term = _empty_search_term(function_args)
@@ -642,15 +702,21 @@ def handle_search_item_appearance_set(function_args, access_token):
 
 
 def handle_get_wow_token_price(function_args, access_token):
-    """Return the current token price in gold, or a short failure string."""
+    """Return the current token price in gold, or a clear failure string."""
     if not access_token:
         return "The Blizzard API is currently unavailable, so I cannot look up the WoW Token price."
-    blizzard_api.last_error_was_auth = False
+    _reset_blizzard_error_flags()
     token_data = get_wow_token_price(access_token)
     if token_data and "price" in token_data:
         return f"WoW Token price received: Current price is {token_data['price']:,} gold."
-    else:
-        return "Could not retrieve current WoW Token price."
+    error_kind = getattr(blizzard_api, "last_error_kind", None)
+    if getattr(blizzard_api, "last_error_was_auth", False) or error_kind == "auth":
+        return _auth_failed("WoW Token price")
+    if error_kind == "rate_limit":
+        return _rate_limited("WoW Token price")
+    if error_kind == "temporary":
+        return _temporary_failure("WoW Token price")
+    return "Could not retrieve current WoW Token price."
 
 
 # TOOL_HANDLERS dictionary: maps tool names to handler functions

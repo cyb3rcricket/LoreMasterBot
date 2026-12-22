@@ -1,89 +1,83 @@
 # LoreMasterBot
-A friendly campfire companion for exploring Azeroth lore with real-time Blizzard data.
+A friendly campfire companion for exploring World of Warcraft game data with official Blizzard APIs — available in both a terminal CLI (`main.py`) and an 8-bit Gradio web interface (`web.py`).
+
+> Independent fan project — not affiliated with or endorsed by Blizzard Entertainment.
 
 ## Features
-- In-character WoW lore assistant focused on Azeroth.
-- Natural language conversations with tool-based Blizzard lookups.
-- Blizzard Game Data API coverage:
-  - Creatures and NPC records
-  - Creature families and types
-  - Items (by name or item ID)
-  - Item sets
+- In-character WoW companion focused on Azeroth.
+- Grounded two-pass AI tool calling: factual questions require official Blizzard lookups, ambiguous multi-match searches ask for clarification rather than silently guessing, and unverified non-tool factual replies are blocked.
+- **29 Blizzard Game Data API tools**:
+  - Creatures and NPC records, plus creature families and types
+  - Items (by name or numeric item ID), item classes, item sets, and item appearance sets
   - Quests, plus quest areas, categories, and types
-  - Mounts
-  - Achievements
+  - Mounts, titles, toys, battle pets, and heirlooms
+  - Achievements and achievement categories
   - Spells and abilities
-  - Raids and dungeons (Journal Instances)
-  - Journal encounters (dungeon-journal bosses)
-  - Journal expansions
+  - Raids and dungeons (Journal Instances), dungeon-journal encounters (bosses), and expansions
   - Playable races, classes, and specializations
   - Professions and official skill-tier names
   - Reputation factions and reputation standings/tiers
-  - Titles
-  - Toys
-  - Battle pets
-  - Heirlooms
+  - Player housing decor and rooms
   - Official media metadata (icon/asset URLs) for supported entities
-  - Current WoW Token price
-- Local model workflow with Ollama by default, plus optional Gemini or custom OpenAI-compatible endpoints.
-- Credential loading from `.env`.
-- Automatic token refresh with retry logic.
-- In-memory caching for repeated API requests.
-- Loading spinner during Blizzard API fetches for better UX.
-- Smart conversation history management (keeps ~7 full turns for context).
+  - Current WoW Token price (60-second TTL cache)
+- **Two interfaces**:
+  - Terminal CLI (`python main.py`) with loading spinner.
+  - 8bitcn-ui styled Gradio Search-to-Chat web UI (`python web.py`) with isolated per-session history, mobile/iPad responsive layout, and private password authentication for hosted mode.
+- **Multi-provider OpenAI-compatible AI support**: local Ollama by default (`ollama`), Google Gemini (`gemini`), or any OpenAI-compatible endpoint (`custom`, such as OpenAI, xAI/Grok, or Groq).
+- **Operational safeguards**: OAuth token auto-refresh, bounded retries on HTTP 429/502–504, bounded in-memory TTL caches, configurable prompt/token/history/concurrency/rate limits, secret redaction in logs, and fail-closed hosted authentication.
 
-LoreMasterBot answers from official Blizzard structured Game Data only. It does **not** provide general character biographies, unofficial lore write-ups, or location guides beyond what those APIs return. If Blizzard has no structured record for a question, the bot will say so rather than inventing an answer.
+LoreMasterBot answers from official Blizzard structured Game Data only. It does **not** provide general character biographies, unofficial lore write-ups, or location guides beyond what those APIs return.
 
 ## Project Structure
-The project is organized into a clean, modular structure for maintainability:
 
 ```text
 LoreMasterBot/
-├── main.py                 # Entry point
-├── requirements.txt        # Python dependencies
-├── requirements-dev.txt    # Test dependencies
-├── .env.example            # Example environment file
-├── README.md               # This file
-└── src/                    # Main source code
-    ├── __init__.py
-    ├── config.py           # Configuration, prompts, and credentials
+├── main.py                      # Terminal CLI entry point
+├── web.py                       # Gradio web UI entry point
+├── render.yaml                  # Render Free Tier Blueprint (plan: free)
+├── .python-version              # Pinned Python 3.12.16 for Render
+├── requirements.txt             # Runtime dependencies
+├── requirements-dev.txt         # Test dependencies
+├── .env.example                 # Example environment variables (no secrets)
+├── docs/
+│   ├── ARCHITECTURE.md          # End-to-end flow and module map
+│   ├── DEPLOYMENT-RENDER.md     # Render Free Tier setup & cost controls
+│   ├── TECHNICAL-GUIDE.md       # Plain-English technical & interview guide
+│   ├── TESTING.md               # Automated test & mocked browser QA record
+│   └── KNOWN-LIMITATIONS.md     # Free-tier, auth, grounding & compliance limits
+└── src/
+    ├── config.py                # Env settings, hosted validation, secret redaction
+    ├── bot.py                   # Two-pass tool-calling chat loop & client setup
+    ├── web.py                   # Gradio Search-to-Chat UI, auth & session state
     ├── api/
-    │   ├── __init__.py
-    │   └── blizzard.py     # Blizzard API client with caching
-    ├── tools/
-    │   ├── __init__.py
-    │   ├── schemas.py      # OpenAI tool schemas
-    │   └── handlers.py     # Tool call handlers
-    └── bot.py              # Main chat loop and orchestration
+    │   └── blizzard.py          # Blizzard OAuth, search disambiguation & TTL cache
+    └── tools/
+        ├── schemas.py           # 29 OpenAI tool schemas
+        └── handlers.py          # Tool execution & structured error/grounding text
 ```
 
-## Installation & Setup
-1. Open a terminal in the project directory.
-2. Install dependencies:
+## Local Setup & Running
+
+1. Create a virtual environment and install dependencies:
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate
 python -m pip install -r requirements.txt
 ```
 
-For local development and tests, also install:
+For development and running tests:
 
 ```bash
 python -m pip install -r requirements-dev.txt
 ```
 
-3. Install and start Ollama (if not already running):
+2. Copy `.env.example` to `.env` and fill in your Blizzard credentials (and AI provider settings). For the default local Ollama setup:
 
 ```bash
 ollama serve
-```
-
-4. Pull the model used by the bot:
-
-```bash
 ollama pull llama3.1:8b
 ```
-
-5. Create a `.env` file in the project root (see `.env.example`). Minimum for the default local setup:
 
 ```env
 BLIZZARD_CLIENT_ID=your_client_id_here
@@ -93,83 +87,58 @@ LLM_MODEL=llama3.1:8b
 LLM_BASE_URL=http://localhost:11434/v1
 ```
 
-6. Run the bot:
+3. Run either interface:
 
 ```bash
+# Terminal CLI
 python main.py
+
+# Local Web UI (binds 127.0.0.1:7860)
+python web.py
 ```
 
 ## How to Use
-Type naturally, like you are talking to a fellow adventurer by the fire.
-
-Examples:
+Ask naturally about official World of Warcraft entities:
 - "Tell me about the Human race"
-- "Tell me about Death Knights"
-- "What is Frost specialization?"
 - "Who is Professor Putricide?"
-- "Tell me about Blacksmithing"
-- "What is the Judgement Armor set?"
-- "What reputation levels are there?"
-- "What is item 19019?"
-- "Tell me about Thunderfury"
-- "What is the quest The Lich King's Fall?"
+- "What is item 19019?" / "Tell me about Thunderfury"
 - "Tell me about the mount Invincible"
-- "What is Ahead of the Curve?"
-- "What does Fireball do?"
 - "Tell me the story of Karazhan"
-- "Who are the Nightfallen?"
-- "Tell me about the title Loremaster"
-- "How do I get Mr. Pinchy?"
-- "Tell me about Pandaren Fire Spirit"
-- "What is Tattered Dreadmist Robe?"
 - "What is the current WoW Token price?"
+- "help" / "What can you do?"
 
-Questions about a famous character's life story (for example a full biography) are outside what Blizzard's structured Game Data APIs provide. The bot will admit that rather than filling the gap from model memory.
+In the CLI, type `quit` to exit. In the web UI, click **New Search** to clear your session and start a new conversation.
 
-Type `quit` to exit.
+## AI Providers
 
-## AI Provider
+Set `LLM_PROVIDER` in `.env` (or Render environment variables):
 
-LoreMasterBot talks to the language model through the existing OpenAI Python client. The same chat loop is used for every provider. Set `LLM_PROVIDER` in `.env` to choose one:
+- **`ollama`** — Local/private desktop default (`http://localhost:11434/v1`). Not allowed on `localhost` in hosted mode.
+- **`gemini`** — Google Gemini via its OpenAI-compatible endpoint (`GEMINI_API_KEY` + `LLM_MODEL`).
+- **`custom`** — Any OpenAI-compatible endpoint (`LLM_BASE_URL` + `LLM_API_KEY` + `LLM_MODEL`), such as OpenAI, xAI/Grok, or Groq.
 
-- **Ollama** — local/private. No cloud API key required.
-- **Gemini** — cloud mode using your Gemini API key and Google's OpenAI-compatible endpoint.
-- **Custom** — any compatible OpenAI-style endpoint.
+Unused provider keys can be left blank. Never commit `.env` or real API keys.
 
-Ollama:
+## Hosted Deployment (Render Free Tier)
 
-```env
-LLM_PROVIDER=ollama
-LLM_MODEL=llama3.1:8b
-LLM_BASE_URL=http://localhost:11434/v1
-```
+LoreMasterBot includes a ready-to-review `render.yaml` Blueprint and fail-closed `HOSTED_MODE=true` support (`0.0.0.0:$PORT`, mandatory `WEB_AUTH_USERNAME` / `WEB_AUTH_PASSWORD`, `share=False`, bounded queue/concurrency, and resource caps).
 
-Gemini:
+See **[docs/DEPLOYMENT-RENDER.md](docs/DEPLOYMENT-RENDER.md)** for full setup, provider options, spending-cap safeguards, and post-deploy verification steps.
 
-```env
-LLM_PROVIDER=gemini
-LLM_MODEL=<your Gemini model>
-GEMINI_API_KEY=<your key>
-```
+## Documentation & Tests
 
-Custom:
+- **Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Plain-English Technical Guide**: [docs/TECHNICAL-GUIDE.md](docs/TECHNICAL-GUIDE.md)
+- **Testing & QA Record**: [docs/TESTING.md](docs/TESTING.md)
+- **Known Limitations**: [docs/KNOWN-LIMITATIONS.md](docs/KNOWN-LIMITATIONS.md)
 
-```env
-LLM_PROVIDER=custom
-LLM_MODEL=<model>
-LLM_BASE_URL=<endpoint>
-LLM_API_KEY=<key>
-```
-
-Do not commit real API keys. Unused provider keys can be left blank.
-
-## Run tests
+Run the offline automated test suite (no live API keys needed):
 
 ```bash
 python -m pytest -q
 ```
 
-## Security Note
-- Keep Blizzard and LLM credentials in `.env`.
-- Never commit `.env`.
-- If required credentials for the selected provider are missing, the bot exits with a clear warning.
+## Security Notes
+- Keep Blizzard, AI provider, and web auth credentials in `.env` locally or in Render's Environment dashboard — never in source files or `render.yaml`.
+- Hosted mode fails closed if `WEB_AUTH_USERNAME` or `WEB_AUTH_PASSWORD` is missing (or password < 8 characters) or if `ollama` points to `localhost`.
+- Error logs scrub configured secrets and bearer/API-key patterns before printing.

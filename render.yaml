@@ -1,0 +1,59 @@
+# Render Blueprint for LoreMasterBot (Free Tier private personal web service).
+#
+# Notes:
+# - `plan: free` is explicit because omitting `plan` defaults to a paid tier.
+# - `sync: false` marks secrets and provider choices to be entered securely in
+#   the Render Dashboard — never commit real keys or passwords to git.
+# - Render Free instances spin down after ~15 minutes of inactivity and take
+#   roughly 30-60 seconds to cold-start on the next visit.
+services:
+  - type: web
+    name: loremasterbot
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: python web.py
+    healthCheckPath: /
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.16"
+      - key: HOSTED_MODE
+        value: "true"
+      - key: BLIZZARD_REGION
+        value: "us"
+      - key: BLIZZARD_LOCALE
+        value: "en_US"
+      - key: BLIZZARD_CLIENT_ID
+        sync: false
+      - key: BLIZZARD_CLIENT_SECRET
+        sync: false
+      - key: WEB_AUTH_USERNAME
+        sync: false
+      - key: WEB_AUTH_PASSWORD
+        sync: false
+      - key: LLM_PROVIDER
+        sync: false
+      - key: LLM_MODEL
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: LLM_BASE_URL
+        sync: false
+      - key: LLM_API_KEY
+        sync: false
+      - key: LLM_MAX_TOKENS
+        value: "700"
+      - key: LLM_REQUEST_TIMEOUT
+        value: "30"
+      - key: MAX_PROMPT_CHARS
+        value: "1000"
+      - key: MAX_HISTORY_TURNS
+        value: "7"
+      - key: MAX_TOOL_CALLS_PER_TURN
+        value: "5"
+      - key: WEB_RATE_LIMIT_SECONDS
+        value: "2"
+      - key: WEB_MAX_QUEUE_SIZE
+        value: "10"
+      - key: WEB_CONCURRENCY_LIMIT
+        value: "2"
