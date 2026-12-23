@@ -212,3 +212,29 @@ TOOL_SCHEMAS = [
     },
 ]
 TOOL_SCHEMAS.extend(_search_schema(*spec) for spec in _RESOLVER_TOOL_SPECS)
+
+
+def _compact_schema(schema):
+    """Move the short parameter hints to the function, preserving validation."""
+    fn = schema["function"]
+    params = fn["parameters"]
+    props = params["properties"]
+    hints = {
+        "get_wow_token_price": "Current WoW Token price.",
+        "search_creature": "NPC or creature record by name, not biography.",
+        "search_journal_expansion": "Dungeon journal by expansion name.",
+        "search_journal_instance_by_name": "Raid or dungeon by name.",
+        "search_item_appearance_set": "Transmog appearance set by name.",
+        "search_quest_group": "Quest area, category or type by name.",
+        "search_reputation_tiers": "Reputation standings, e.g. Exalted.",
+    }
+    description = hints.get(fn["name"])
+    if description is None:
+        description = next(iter(props.values()))["description"].split(", e.g.")[0]
+    fields = {k: {p: v for p, v in spec.items() if p != "description"}
+              for k, spec in props.items()}
+    return {**schema, "function": {**fn, "description": description,
+            "parameters": {**params, "properties": fields}}}
+
+
+COMPACT_TOOL_SCHEMAS = [_compact_schema(schema) for schema in TOOL_SCHEMAS]

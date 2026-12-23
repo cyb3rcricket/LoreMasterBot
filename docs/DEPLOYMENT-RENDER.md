@@ -64,7 +64,9 @@ Enter all secrets directly in **Render Dashboard → Environment**. Never commit
 | `LLM_MAX_TOKENS` | `700` | Caps output tokens per model call (range: `64`–`4096`). |
 | `LLM_REQUEST_TIMEOUT` | `30` | Seconds before an AI provider request times out (`5`–`120`). |
 | `MAX_PROMPT_CHARS` | `1000` | Rejects oversized prompts before calling the AI provider (`50`–`4000`). |
-| `MAX_HISTORY_TURNS` | `7` | Number of recent conversation turns kept in context (`1`–`20`). |
+| `COMPACT_CONTEXT` | `true` | Short instructions and tool descriptions. Historical lookups become hints. Set false for standard local behavior. |
+| `MAX_TOOL_RESULT_CHARS` | `3500` | Per formatted payload, 1000–8000. Standard default 8000. |
+| `MAX_HISTORY_TURNS` | `4` | Number of recent conversation turns kept in context (`1`–`20`). |
 | `MAX_TOOL_CALLS_PER_TURN` | `5` | Maximum Blizzard tool calls executed in one user turn (`1`–`10`). |
 | `WEB_RATE_LIMIT_SECONDS` | `2` | Per-session cooldown between submissions (`0`–`60`). |
 | `WEB_MAX_QUEUE_SIZE` | `10` | Maximum queued web requests (`1`–`100`). |

@@ -47,8 +47,8 @@ services:
         value: "30"
       - key: MAX_PROMPT_CHARS
         value: "1000"
-      - key: MAX_HISTORY_TURNS
-        value: "7"
+      - key: COMPACT_CONTEXT
+        value: "true"
       - key: MAX_TOOL_CALLS_PER_TURN
         value: "5"
       - key: WEB_RATE_LIMIT_SECONDS

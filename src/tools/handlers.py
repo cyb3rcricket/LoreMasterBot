@@ -8,6 +8,7 @@ user-facing answer from it.
 TOOL_HANDLERS is the dispatcher: tool name → function. The chat loop looks
 up the name and calls the function with (arguments_dict, access_token).
 """
+from src.config import MAX_TOOL_RESULT_CHARS
 import src.api.blizzard as blizzard_api
 from src.api.blizzard import (
     find_reputation_tiers,
@@ -45,8 +46,6 @@ from src.api.blizzard import (
 )
 
 
-# Maximum length of a serialized tool result sent back to the model.
-MAX_TOOL_RESULT_CHARS = 8000
 
 _PRIORITY_DOCUMENT_KEYS = (
     "id",
