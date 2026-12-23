@@ -63,3 +63,32 @@ The following could **not** be run in this offline preparation phase and must be
 2. Live tool-calling compatibility and response quality with your chosen hosted AI provider/model (`gemini` or `custom`).
 3. Live Render Free Tier build, startup health check on `/`, `0.0.0.0:$PORT` binding, and 15-minute idle spin-down / cold-start recovery on real iPad Safari.
 4. External Google Fonts (`Press Start 2P` / `JetBrains Mono`) rendering on a real browser outside the sandbox.
+
+## Hosted context regression checks
+
+Run each profile in a fresh process with no local overrides.
+
+```sh
+COMPACT_CONTEXT=false python -m pytest -q
+COMPACT_CONTEXT=true python -m pytest -q
+python -m scripts.measure_context
+```
+
+The optional benchmark uses tiktoken (development only). Its first run may
+download the o200k_base vocabulary. No prompts are sent to a provider.
+The fixtures deliberately reuse an item question and vary the synthetic
+payload size. They test input size only, not routing or answer quality.
+Counts cover compact JSON for messages, tools and tool choice. Chat templates,
+provider overhead, generated arguments, reasoning, output and retries can
+change actual usage. The controls are per payload and per turn, not a hard
+quota. Long answers and several large results can still exceed a minute limit.
+
+Compact mode keeps original turn history available to the UI. Only previous
+turns in outgoing requests lose tool protocol messages. Query hints include
+the requested name or ID and, when available, a leading single-record ID.
+They are not proof that a lookup succeeded. Before relying on hosted results,
+compare provider usage and routing on IDs, ambiguous names, sparse records,
+follow-ups, mixed failures and multi-tool questions. Check whether the shorter
+payload cap drops needed details. Override MAX_TOOL_RESULT_CHARS separately
+if needed. Remove explicit history and payload overrides to restore profile
+defaults when switching COMPACT_CONTEXT.

@@ -34,7 +34,7 @@ from src import config as app_config
 from src.api import blizzard as blizzard_api
 from src.api.blizzard import ensure_valid_token, get_access_token
 from src.tools.handlers import TOOL_HANDLERS
-from src.tools.schemas import TOOL_SCHEMAS
+from src.tools.schemas import COMPACT_TOOL_SCHEMAS, TOOL_SCHEMAS
 
 # Exact-match greetings, help queries, and conversational filler. These skip
 # Blizzard lookups. Short WoW names such as "Invincible" are intentionally NOT
@@ -719,6 +719,38 @@ def _append_mixed_failure_note(response, failed_outcomes):
     return f"{response.rstrip()}\n\nNote: {note}"
 
 
+def _compact_prior(history):
+    """Project completed turns for the wire only. Never replay stale tool data."""
+    projected = []
+    hints = {}
+    for msg in history:
+        role = msg["role"]
+        if role == "user":
+            hints = {}
+            projected.append(msg)
+        elif role == "assistant" and msg.get("tool_calls"):
+            for call in msg["tool_calls"]:
+                fn = call.get("function", {})
+                args, _ = _normalize_tool_arguments(fn.get("arguments"))
+                name = fn.get("name")
+                if name in TOOL_HANDLERS:
+                    hints[call.get("id")] = f"{name} {_extract_query_label(args)[:80]}"
+        elif role == "tool":
+            # Only a leading record ID, never nested IDs (drops, NPCs, etc.).
+            match = re.match(r"""^[^:]{1,80} data received: \{['"]id['"]:\s*(\d+)\b""",
+                             msg.get("content") or "")
+            key = msg.get("tool_call_id")
+            if match and key in hints:
+                hints[key] += " record ID " + match[1]
+        elif role == "assistant" and msg.get("content"):
+            text = msg["content"]
+            if hints:
+                text += "\n[Prior lookup hints: " + ", ".join(hints.values()) + "]"
+            projected.append({"role": role, "content": text})
+            hints = {}
+    return projected
+
+
 def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
     """Execute one full user turn using the passed-in history list.
 
@@ -744,9 +776,13 @@ def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
     # First model call. tool_choice="none" forbids tools on greetings/help.
     # tool_choice="required" forces a tool on everything else so a model
     # cannot answer a named entity from training memory.
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-    ] + active_history
+    compact = app_config.COMPACT_CONTEXT
+    prompt = app_config.COMPACT_SYSTEM_PROMPT if compact else SYSTEM_PROMPT
+    prior = active_history[:-1]
+    if compact:
+        prior = _compact_prior(prior)
+    messages = [{"role": "system", "content": prompt}] + prior + active_history[-1:]
+    current_start = len(active_history)
 
     active_model = LLM_MODEL or app_config.LLM_MODEL
     first_spinner = Spinner("Consulting the ancient scrolls...") if use_spinner else None
@@ -756,7 +792,7 @@ def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
         chat_completion = client.chat.completions.create(
             messages=messages,
             model=active_model,
-            tools=TOOL_SCHEMAS,
+            tools=COMPACT_TOOL_SCHEMAS if compact else TOOL_SCHEMAS,
             tool_choice="none" if is_conversational else "required",
             max_tokens=app_config.LLM_MAX_TOKENS,
             timeout=LLM_REQUEST_TIMEOUT,
@@ -870,7 +906,7 @@ def process_user_turn(user_prompt, conversation_history=None, use_spinner=True):
                 # notes for any unsuccessful sibling lookups.
                 try:
                     final_completion = client.chat.completions.create(
-                        messages=[{"role": "system", "content": SYSTEM_PROMPT}] + active_history,
+                        messages=messages + active_history[current_start:],
                         model=active_model,
                         max_tokens=app_config.LLM_MAX_TOKENS,
                         timeout=LLM_REQUEST_TIMEOUT,
